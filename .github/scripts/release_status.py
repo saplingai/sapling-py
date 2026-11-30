@@ -42,7 +42,7 @@ def git(repo, *args):
 
 
 def read_version(repo):
-    with open(os.path.join(repo, VERSION_FILE)) as f:
+    with open(os.path.join(repo, VERSION_FILE), encoding='utf-8') as f:
         m = VERSION_RE.search(f.read())
     if not m:
         raise RuntimeError('no __version__ in {}'.format(VERSION_FILE))
@@ -142,12 +142,12 @@ def main(argv):
     status = release_status(os.getcwd(), pypi='--no-pypi' not in argv)
     print(json.dumps(status, indent=2))
     if os.environ.get('GITHUB_OUTPUT'):
-        with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
             for key, value in status.items():
                 if not isinstance(value, list):
                     f.write('{}={}\n'.format(key, value))
     if os.environ.get('RELEASE_NOTES_FILE'):
-        with open(os.environ['RELEASE_NOTES_FILE'], 'w') as f:
+        with open(os.environ['RELEASE_NOTES_FILE'], 'w', encoding='utf-8') as f:
             for c in status['unreleased']:
                 f.write('- {} {}\n'.format(c['sha'], c['subject']))
             if status['new_methods']:
