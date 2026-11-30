@@ -98,6 +98,16 @@ def test_renamed_or_private_methods_stay_patch(repo):
     assert s['bump'] == 'patch'
 
 
+def test_nested_helper_is_not_a_public_method(repo):
+    _commit(repo, {'sapling/client.py': CLIENT.replace(
+        '        return text\n',
+        '        def strip(x):\n            return x.strip()\n        return strip(text)\n')},
+            'nested helper')
+    s = rs.release_status(str(repo), pypi=False)
+    assert s['new_methods'] == []
+    assert s['bump'] == 'patch'
+
+
 def test_base_is_the_version_bump_without_a_tag(repo):
     _commit(repo, {'sapling/client.py': CLIENT + '# a\n'}, 'released change')
     _commit(repo, _version('1.2.4'), 'bump version to 1.2.4')
