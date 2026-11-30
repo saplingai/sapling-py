@@ -24,7 +24,7 @@ deliberately in the same PR).
 | `docs/source/` | Sphinx + MyST docs built by Read the Docs (https://sapling.readthedocs.io/). `api.md` autodocs `SaplingClient`. |
 | `docs/requirements.txt` | Fully pinned docs build deps (Dependabot watches this file). |
 | `README.md` | Doubles as the PyPI long description (`pyproject.toml` references it). |
-| `.github/workflows/` | AI PR-review automation only; no test CI yet. |
+| `.github/workflows/` | Test + PyPI release (`release.yml`), weekly release PR (`release-pr.yml`), AI PR-review automation. |
 
 ## Commands
 
@@ -91,6 +91,13 @@ doesn't have, it builds, publishes via PyPI trusted publishing (no token; GitHub
 environment `pypi`), tags the commit `v<version>`, and smoke-installs it. So:
 **bumping `version.py` in a PR is the release** — merge it and watch the run.
 Merging without a bump only tests. Read the Docs rebuilds automatically.
+
+A merge without a bump doesn't stay unreleased: `.github/workflows/release-pr.yml`
+runs every Monday (or "Run workflow") and, when commits changing shipped files
+(`sapling/`, `pyproject.toml`, `setup.py`, `README.md`, `LICENSE`) landed since the
+current version's release, opens `Release sapling-py <next>`. The bump is minor when a
+commit adds a public method, else patch (`.github/scripts/release_status.py`, tests in
+`test/test_release_status.py`). Feature PRs can still bump `version.py` themselves.
 
 Manual fallback (e.g. PyPI trusted publishing is down), from a clean checkout of
 the merged commit:
