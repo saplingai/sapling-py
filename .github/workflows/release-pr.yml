@@ -1,0 +1,111 @@
+name: Release PR
+
+# Weekly release train. When commits that change shipped files (the package and its
+# build metadata, see .github/scripts/release_status.py) landed on master since the
+# current version was released, and that version is already on PyPI, open a PR that
+# bumps sapling/version.py and lists those commits. Merging it releases: release.yml
+# publishes the new version to PyPI and tags the merge commit. So a release is one
+# review + merge.
+#
+# The bump is minor when one of the commits adds a public method, else patch. Edit
+# sapling/version.py on the PR branch before merging to choose differently.
+#
+# Skips when nothing shippable changed, when the current version isn't on PyPI yet
+# (a bump is merged but its publish failed or is still running: check release.yml),
+# or when the release PR is already open. "Run workflow" runs it now.
+#
+# Token: PR_RESOLVER_TOKEN when set, so the PR's own CI runs (a PR opened with
+# GITHUB_TOKEN starts no workflows). Falls back to GITHUB_TOKEN, which needs
+# Settings > Actions > "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  schedule:
+    - cron: '30 16 * * 1'   # Mondays 16:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.PR_RESOLVER_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PR_RESOLVER_TOKEN || github.token }}
+
+      - name: Release status
+        id: status
+        env:
+          RELEASE_NOTES_FILE: ${{ runner.temp }}/unreleased.md
+        run: python3 .github/scripts/release_status.py
+
+      - name: Decide
+        id: decide
+        env:
+          PUBLISHED: ${{ steps.status.outputs.published }}
+          COUNT: ${{ steps.status.outputs.unreleased_count }}
+          VERSION: ${{ steps.status.outputs.version }}
+          BRANCH: release/v${{ steps.status.outputs.next_version }}
+        run: |
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISHED" != "true" ]; then
+            echo "::warning::sapling-py $VERSION is not on PyPI yet. A bump is merged but unpublished: check the release.yml run for that merge"
+            echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$COUNT" = "0" ]; then
+            echo "::notice::sapling-py $VERSION: nothing shippable changed since the release"
+            echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          open_pr="$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // ""')"
+          if [ -n "$open_pr" ]; then
+            echo "::notice::release PR already open: $open_pr"
+            echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "open=true" >> "$GITHUB_OUTPUT"
+
+      - name: Bump, push and open the PR
+        if: steps.decide.outputs.open == 'true'
+        env:
+          BRANCH: ${{ steps.decide.outputs.branch }}
+          VERSION: ${{ steps.status.outputs.version }}
+          NEXT: ${{ steps.status.outputs.next_version }}
+          BUMP: ${{ steps.status.outputs.bump }}
+          COUNT: ${{ steps.status.outputs.unreleased_count }}
+          NOTES: ${{ runner.temp }}/unreleased.md
+          BODY: ${{ runner.temp }}/body.md
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          printf "__version__ = '%s'\n" "$NEXT" > sapling/version.py
+          got="$(python3 -c "exec(open('sapling/version.py').read()); print(__version__)")"
+          if [ "$got" != "$NEXT" ]; then
+            echo "::error::version.py reads $got, expected $NEXT"; exit 1
+          fi
+          git add sapling/version.py
+          git commit -m "bump version to $NEXT"
+          # The branch is this workflow's own; a leftover one (its PR was closed)
+          # is replaced with a fresh bump of current master.
+          git push --force origin "refs/heads/$BRANCH"
+          {
+            echo "Release sapling-py $NEXT ($BUMP bump from $VERSION) with the $COUNT commit(s) that changed shipped files since the last release:"
+            echo
+            cat "$NOTES"
+            echo
+            echo "Merging publishes $NEXT to PyPI and tags the merge commit (release.yml, trusted publishing). Check that the release run is green and \`pip index versions sapling-py\` shows $NEXT."
+            echo
+            echo "Wrong bump? Edit sapling/version.py on this branch before merging. Not ready to release? Close this PR; next week's run opens a fresh one while there are unreleased commits."
+            echo
+            echo "Opened by the weekly Release PR workflow (release-pr.yml)."
+          } > "$BODY"
+          gh pr create --base master --head "$BRANCH" --title "Release sapling-py $NEXT" --body-file "$BODY"
