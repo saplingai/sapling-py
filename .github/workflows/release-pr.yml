@@ -12,7 +12,9 @@ name: Release PR
 #
 # Skips when nothing shippable changed, when the current version isn't on PyPI yet
 # (a bump is merged but its publish failed or is still running: check release.yml),
-# or when the release PR is already open. "Run workflow" runs it now.
+# or when the release PR (branch release/next) is already open at that version or
+# higher. If it is open at a lower one (a public method landed since), it is
+# re-bumped and retitled instead of a second PR opening. "Run workflow" runs it now.
 #
 # Token: PR_RESOLVER_TOKEN when set, so the PR's own CI runs (a PR opened with
 # GITHUB_TOKEN starts no workflows). Falls back to GITHUB_TOKEN, which needs
@@ -55,7 +57,8 @@ jobs:
           PUBLISHED: ${{ steps.status.outputs.published }}
           COUNT: ${{ steps.status.outputs.unreleased_count }}
           VERSION: ${{ steps.status.outputs.version }}
-          BRANCH: release/v${{ steps.status.outputs.next_version }}
+          NEXT: ${{ steps.status.outputs.next_version }}
+          BRANCH: release/next
         run: |
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           if [ "$PUBLISHED" != "true" ]; then
@@ -66,17 +69,29 @@ jobs:
             echo "::notice::sapling-py $VERSION: nothing shippable changed since the release"
             echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          open_pr="$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // ""')"
-          if [ -n "$open_pr" ]; then
-            echo "::notice::release PR already open: $open_pr"
-            echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
+          # One release PR at a time, always on the same branch. When it is already
+          # open at a version >= the one computed now (including a manual override on
+          # the branch), leave it: merging it releases everything on master anyway.
+          # When the computed version is higher (a public method landed since it was
+          # opened, so patch -> minor), re-bump the branch and retitle the PR.
+          pr="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // ""')"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          if [ -n "$pr" ]; then
+            git fetch -q origin "refs/heads/$BRANCH"
+            pr_version="$(git show FETCH_HEAD:sapling/version.py | sed -nE "s/^__version__ *= *['\"]([^'\"]+)['\"].*/\1/p")"
+            if python3 -c 'import sys; t=lambda v: tuple(int(x) for x in v.split(".")); sys.exit(0 if t(sys.argv[1]) >= t(sys.argv[2]) else 1)' "$pr_version" "$NEXT"; then
+              echo "::notice::release PR #$pr is open at $pr_version (>= $NEXT); leaving it"
+              echo "open=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "::notice::release PR #$pr is at $pr_version, below $NEXT; re-bumping it"
           fi
           echo "open=true" >> "$GITHUB_OUTPUT"
 
-      - name: Bump, push and open the PR
+      - name: Bump, push and open or update the PR
         if: steps.decide.outputs.open == 'true'
         env:
           BRANCH: ${{ steps.decide.outputs.branch }}
+          PR: ${{ steps.decide.outputs.pr }}
           VERSION: ${{ steps.status.outputs.version }}
           NEXT: ${{ steps.status.outputs.next_version }}
           BUMP: ${{ steps.status.outputs.bump }}
@@ -94,8 +109,7 @@ jobs:
           fi
           git add sapling/version.py
           git commit -m "bump version to $NEXT"
-          # The branch is this workflow's own; a leftover one (its PR was closed)
-          # is replaced with a fresh bump of current master.
+          # The branch is this workflow's own: it always holds one bump of current master.
           git push --force origin "refs/heads/$BRANCH"
           {
             echo "Release sapling-py $NEXT ($BUMP bump from $VERSION) with the $COUNT commit(s) that changed shipped files since the last release:"
@@ -104,8 +118,12 @@ jobs:
             echo
             echo "Merging publishes $NEXT to PyPI and tags the merge commit (release.yml, trusted publishing). Check that the release run is green and \`pip index versions sapling-py\` shows $NEXT."
             echo
-            echo "Wrong bump? Edit sapling/version.py on this branch before merging. Not ready to release? Close this PR; next week's run opens a fresh one while there are unreleased commits."
+            echo "Wrong bump? Edit sapling/version.py on this branch before merging; the weekly run leaves an open PR alone unless it needs a higher version. Not ready to release? Close this PR; next week's run opens a fresh one while there are unreleased commits."
             echo
             echo "Opened by the weekly Release PR workflow (release-pr.yml)."
           } > "$BODY"
-          gh pr create --base master --head "$BRANCH" --title "Release sapling-py $NEXT" --body-file "$BODY"
+          if [ -n "$PR" ]; then
+            gh pr edit "$PR" --title "Release sapling-py $NEXT" --body-file "$BODY"
+          else
+            gh pr create --base master --head "$BRANCH" --title "Release sapling-py $NEXT" --body-file "$BODY"
+          fi
