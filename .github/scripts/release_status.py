@@ -27,9 +27,11 @@ import urllib.request
 PACKAGE = 'sapling-py'
 VERSION_FILE = 'sapling/version.py'
 SHIPPED_PATHS = ['sapling', 'pyproject.toml', 'setup.py', 'README.md', 'LICENSE']
-# A new public method on any class in the package (`    def name(`), which the
-# repo's convention releases as a minor version.
-PUBLIC_DEF = re.compile(r'^\s+def ([a-z][A-Za-z0-9_]*)\(')
+# A new public method on a class in the package (`    def name(`, one indent level, so
+# helpers nested inside a method don't count), which the repo's convention releases as
+# a minor version.
+PUBLIC_DEF = re.compile(r'^    def ([a-z][A-Za-z0-9_]*)\(')
+VERSION_RE = re.compile(r'''^__version__\s*=\s*['"]([^'"]+)['"]''', re.M)
 
 
 def git(repo, *args):
@@ -40,10 +42,11 @@ def git(repo, *args):
 
 
 def read_version(repo):
-    scope = {}
     with open(os.path.join(repo, VERSION_FILE)) as f:
-        exec(f.read(), scope)
-    return scope['__version__']
+        m = VERSION_RE.search(f.read())
+    if not m:
+        raise RuntimeError('no __version__ in {}'.format(VERSION_FILE))
+    return m.group(1)
 
 
 def bump_version(version, part):
