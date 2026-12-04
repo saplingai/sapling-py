@@ -165,6 +165,9 @@ def test_rephrase_sends_expected_params(client):
             'scores': {'toxicity': 0.9}, 'flagged': True,
             'flagged_categories': ['toxicity'], 'threshold': 0.5,
         }),
+        ('plagiarism', 'plagiarism', {
+            'plagiarism_detected': False, 'similarity': 0.0, 'sources': [],
+        }),
     ],
 )
 @responses.activate
@@ -357,3 +360,44 @@ def test_aidetect_batch_tuple_sent_as_list(client):
     body = _last_request_body()
     assert body['texts'] == ['One draft.']
     assert 'text' not in body
+
+
+@responses.activate
+def test_plagiarism_options(client):
+    payload = {
+        'plagiarism_detected': True,
+        'similarity': 0.567,
+        'exact_similarity': 0.567,
+        'minor_changes_similarity': 0.0,
+        'sources': [],
+    }
+    responses.add(responses.POST, BASE + 'plagiarism', json=payload, status=200)
+    result = client.plagiarism(
+        'Sample text to check.',
+        min_words=10,
+        include_minor_changes=False,
+        exclude_quotes=True,
+        exclude_bibliography=True,
+        exclude_urls=('example.com',),
+        max_queries=6,
+        zero_retention=True,
+    )
+    assert result == payload
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Sample text to check.',
+        'min_words': 10,
+        'include_minor_changes': False,
+        'exclude_quotes': True,
+        'exclude_bibliography': True,
+        'exclude_urls': ['example.com'],
+        'max_queries': 6,
+        'zero_retention': True,
+    }
+
+
+def test_plagiarism_rejects_non_list_exclude_urls(client):
+    with pytest.raises(TypeError):
+        client.plagiarism('Sample text.', exclude_urls='example.com')
+    with pytest.raises(TypeError):
+        client.plagiarism('Sample text.', exclude_urls={'host': 'example.com'})

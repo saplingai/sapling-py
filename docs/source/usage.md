@@ -69,3 +69,17 @@ scores = client.quality(['First draft.', 'Second draft.'], sentence_scores=True)
 langs = client.langdetect(['Bonjour le monde', 'Hello world'])
 ```
 
+(plagiarism)=
+Web plagiarism detection
+------------------------
+
+Check text against the public web for exact copies and lightly edited passages:
+
+```python
+report = client.plagiarism(
+    article_text,
+    exclude_quotes=True,
+    exclude_urls=['example.com'],
+)
+```
+

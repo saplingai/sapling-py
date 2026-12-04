@@ -1350,3 +1350,80 @@ class SaplingClient:
         if context is not None:
             data['context'] = context
         return self._request(url, data)
+
+    def plagiarism(self, text, min_words=None, include_minor_changes=None,
+                   exclude_quotes=None, exclude_bibliography=None,
+                   exclude_urls=None, max_queries=None, zero_retention=None):
+        '''Check text against the public web for exact copies and lightly edited
+        passages.
+
+        See https://sapling.ai/docs/api/plagiarism for full field details.
+
+        .. code-block:: python
+
+            client.plagiarism(
+                'Chlorophyll pigments inside chloroplasts absorb mostly blue and red '
+                'wavelengths while reflecting green light back toward observers.',
+                exclude_quotes=True,
+                exclude_urls=['example.com'],
+            )
+
+        :param text: Plain text to check for web plagiarism, up to 25,000 characters.
+            Span offsets index this exact string in Unicode code points.
+        :type text: str
+        :param min_words: Shortest verbatim run of words reported (6-50; API default 8).
+        :type min_words: int
+        :param include_minor_changes: Also detect lightly edited passages alongside
+            exact runs (API default True).
+        :type include_minor_changes: bool
+        :param exclude_quotes: Exclude words inside double quotation marks or
+            Markdown block quotes (API default False).
+        :type exclude_quotes: bool
+        :param exclude_bibliography: Exclude a trailing References / Bibliography /
+            Works Cited section (API default False).
+        :type exclude_bibliography: bool
+        :param exclude_urls: Up to 20 domains or http(s) URL prefixes to exclude
+            from candidate sources.
+        :type exclude_urls: list[str]
+        :param max_queries: Cap the number of sampled web search queries (1-20).
+        :type max_queries: int
+        :param zero_retention: Skip reading/writing the 24-hour result cache and
+            disable billing deduplication (API default False).
+        :type zero_retention: bool
+        :raises TypeError: If ``exclude_urls`` is a string or dict rather than a
+            list/tuple of strings.
+        :rtype: dict
+        :return:
+            - plagiarism_detected: Whether any verified web span matched.
+            - similarity: Overall share of text words covered (0-1).
+            - exact_similarity: Share of text words in verbatim runs (0-1).
+            - minor_changes_similarity: Share of text words in lightly edited spans (0-1).
+            - sources: Matched web sources with ``url``, ``title``, ``domain``,
+              ``verified`` (``'page'`` or ``'snippet'``), ``matched_words``, and ``spans``.
+            - sentences: Sentence-level match status and ``source_indices``.
+            - search_coverage: Query, fetch, and sampling diagnostics.
+        '''
+        if exclude_urls is not None and (
+                not isinstance(exclude_urls, Iterable)
+                or isinstance(exclude_urls, (str, bytes, dict))):
+            raise TypeError('exclude_urls must be a list of domains or http(s) URLs')
+        url = self.url_endpoint + 'plagiarism'
+        data = {
+            'key': self.api_key,
+            'text': text,
+        }
+        if min_words is not None:
+            data['min_words'] = min_words
+        if include_minor_changes is not None:
+            data['include_minor_changes'] = include_minor_changes
+        if exclude_quotes is not None:
+            data['exclude_quotes'] = exclude_quotes
+        if exclude_bibliography is not None:
+            data['exclude_bibliography'] = exclude_bibliography
+        if exclude_urls is not None:
+            data['exclude_urls'] = list(exclude_urls)
+        if max_queries is not None:
+            data['max_queries'] = max_queries
+        if zero_retention is not None:
+            data['zero_retention'] = zero_retention
+        return self._request(url, data)
