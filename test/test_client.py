@@ -363,6 +363,30 @@ def test_aidetect_batch_tuple_sent_as_list(client):
 
 
 @responses.activate
+def test_aidetect_optional_params_omitted_by_default(client):
+    responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.5}, status=200)
+    client.aidetect('Some prose.')
+    assert _last_request_body() == {'key': API_KEY, 'text': 'Some prose.'}
+
+
+@responses.activate
+def test_aidetect_lang_version_zero_retention_sent_when_provided(client):
+    responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.5}, status=200)
+    client.aidetect('Some prose.', lang='de', version='20261202', zero_retention=True)
+    assert _last_request_body() == {'key': API_KEY, 'text': 'Some prose.', 'lang': 'de',
+                                    'version': '20261202', 'zero_retention': True}
+
+
+@responses.activate
+def test_aidetect_zero_retention_false_still_sent(client):
+    responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.5}, status=200)
+    client.aidetect(['One.', 'Two.'], zero_retention=False)
+    body = _last_request_body()
+    assert body['texts'] == ['One.', 'Two.']
+    assert body['zero_retention'] is False
+
+
+@responses.activate
 def test_plagiarism_options(client):
     payload = {
         'plagiarism_detected': True,
