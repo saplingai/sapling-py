@@ -8,10 +8,10 @@ Compare against grammar checking tools and APIs like Grammarly (Grammerly), Lang
 ## Overview
 
 Sapling is a toolkit for helping developers build language model-powered applications.
-The API provides spelling and grammar checking, autocomplete, tone detection, rephrasing, AI detection,
-zero-shot text classification, structured data extraction, translation, PII detection
-and redaction, content safety scoring, plain-language
-simplification, SEO analysis, and more.
+The API provides spelling and grammar checking, autocomplete, tone detection, rephrasing, AI detection
+(text and URL), plagiarism and source matching, zero-shot text classification, structured data extraction,
+named entity recognition, style guide and inclusive language checking, translation, PII detection
+and redaction, content safety scoring, plain-language simplification, SEO analysis, text chunking, and more.
 
 Key Features:
 - **60% More Corrections**: Outperforms [competing solutions](https://sapling.ai/comparison/api#sapling) at similar accuracy levels using state-of-the-art generative AI models.
@@ -75,9 +75,9 @@ Here's some more information on [request options and response structure](https:/
 
 ## Batch requests
 
-The analysis endpoints — `classify`, `extract`, `safety`, `langdetect`,
-`translate`, `summarize`, `quality` and `aidetect` — also accept a list of
-1-10 texts in
+The analysis endpoints — `classify`, `extract`, `ner`, `styleguide`, `inclusive`,
+`safety`, `langdetect`, `translate`, `summarize`, `quality` and `aidetect` — also
+accept a list of 1-10 texts in
 place of a single string. The batch is sent as one request (the same options
 apply to every item) and returns `{'results': [...]}` with one
 single-response-shaped dict per input, in order:

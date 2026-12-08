@@ -401,3 +401,131 @@ def test_plagiarism_rejects_non_list_exclude_urls(client):
         client.plagiarism('Sample text.', exclude_urls='example.com')
     with pytest.raises(TypeError):
         client.plagiarism('Sample text.', exclude_urls={'host': 'example.com'})
+
+
+@responses.activate
+def test_ner_single_and_batch(client):
+    responses.add(responses.POST, BASE + 'ner', json={'entities': [], 'types': []}, status=200)
+    assert client.ner('Ada works at Acme.', types=['person', 'organization']) == {
+        'entities': [], 'types': [],
+    }
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Ada works at Acme.',
+        'types': ['person', 'organization'],
+    }
+    client.ner(['First.', 'Second.'])
+    assert _last_request_body() == {'key': API_KEY, 'texts': ['First.', 'Second.']}
+    with pytest.raises(TypeError):
+        client.ner('Ada', types='person')
+
+
+@responses.activate
+def test_styleguide_rules_ruleset_and_batch(client):
+    responses.add(responses.POST, BASE + 'styleguide',
+                  json={'compliant': True, 'violations': []}, status=200)
+    client.styleguide('Click submit.', rules=['Use active voice'])
+    assert _last_request_body() == {
+        'key': API_KEY, 'text': 'Click submit.', 'rules': ['Use active voice'],
+    }
+    client.styleguide(['One.', 'Two.'], ruleset='brand-voice')
+    assert _last_request_body() == {
+        'key': API_KEY, 'texts': ['One.', 'Two.'], 'ruleset': 'brand-voice',
+    }
+    with pytest.raises(ValueError):
+        client.styleguide('Hello')
+    with pytest.raises(ValueError):
+        client.styleguide('Hello', rules=['r1'], ruleset='rs')
+    with pytest.raises(TypeError):
+        client.styleguide('Hello', rules='not-a-list')
+
+
+@responses.activate
+def test_inclusive_single_and_batch(client):
+    responses.add(responses.POST, BASE + 'inclusive',
+                  json={'inclusive': True, 'issues': []}, status=200)
+    client.inclusive('Each member brings their laptop.', categories=['gender'])
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Each member brings their laptop.',
+        'categories': ['gender'],
+    }
+    client.inclusive(('One.', 'Two.'))
+    assert _last_request_body() == {'key': API_KEY, 'texts': ['One.', 'Two.']}
+    with pytest.raises(TypeError):
+        client.inclusive('Hello', categories='gender')
+
+
+@responses.activate
+def test_source_match(client):
+    responses.add(responses.POST, BASE + 'source-match',
+                  json={'similarity': 0.5, 'matches': []}, status=200)
+    sources = [{'id': 's1', 'text': 'Reference document text.'}]
+    res = client.source_match('Draft text.', sources=sources, min_words=6, exclude_quotes=True)
+    assert res == {'similarity': 0.5, 'matches': []}
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Draft text.',
+        'sources': sources,
+        'min_words': 6,
+        'exclude_quotes': True,
+    }
+    with pytest.raises(TypeError):
+        client.source_match('Draft.', sources='not-a-list')
+
+
+@responses.activate
+def test_jd_match(client):
+    responses.add(responses.POST, BASE + 'jd-match',
+                  json={'score': 0.72, 'level': 'moderate'}, status=200)
+    res = client.jd_match('Python engineer resume', 'Looking for Python engineer')
+    assert res == {'score': 0.72, 'level': 'moderate'}
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Python engineer resume',
+        'job_description': 'Looking for Python engineer',
+    }
+
+
+@responses.activate
+def test_url_aidetect(client):
+    responses.add(responses.POST, BASE + 'url-aidetect',
+                  json={'score': 0.12, 'verdict': 'human'}, status=200)
+    res = client.url_aidetect(
+        'https://example.com/post',
+        sent_scores=False,
+        score_string=False,
+        version='20261202',
+        lang='en',
+        zero_retention=True,
+    )
+    assert res == {'score': 0.12, 'verdict': 'human'}
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'url': 'https://example.com/post',
+        'sent_scores': False,
+        'score_string': False,
+        'version': '20261202',
+        'lang': 'en',
+        'zero_retention': True,
+    }
+
+
+@responses.activate
+def test_aidetect_models_get(client):
+    catalog = {'default': '20261202', 'routes': {'en': '20261202'}, 'models': []}
+    responses.add(responses.GET, BASE + 'aidetect/models', json=catalog, status=200)
+    assert client.aidetect_models() == catalog
+    assert responses.calls[-1].request.method == 'GET'
+
+
+@responses.activate
+def test_account_status_and_limits(client):
+    responses.add(responses.POST, BASE + 'account/status',
+                  json={'allowed': True}, status=200)
+    responses.add(responses.POST, BASE + 'account/limits',
+                  json={'monthly_quota': None}, status=200)
+    assert client.account_status() == {'allowed': True}
+    assert _last_request_body() == {'key': API_KEY}
+    assert client.account_limits() == {'monthly_quota': None}
+    assert _last_request_body() == {'key': API_KEY}

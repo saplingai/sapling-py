@@ -62,6 +62,16 @@ class SaplingClient:
         self.default_session_id = str(uuid.uuid4())
         self.session = requests.Session()
 
+    def _parse_response(self, resp):
+        if not 200 <= resp.status_code < 300:
+            raise SaplingError(resp.status_code, resp.text)
+        if not resp.content:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
     def _request(self, url, data):
         '''
         Issues a POST request to the Sapling API and returns the parsed JSON body.
@@ -78,14 +88,22 @@ class SaplingClient:
             json=data,
             timeout=self.timeout,
         )
-        if not 200 <= resp.status_code < 300:
-            raise SaplingError(resp.status_code, resp.text)
-        if not resp.content:
-            return None
-        try:
-            return resp.json()
-        except ValueError:
-            return None
+        return self._parse_response(resp)
+
+    def _get(self, url):
+        '''
+        Issues a GET request to the Sapling API and returns the parsed JSON body.
+
+        :param url: Fully-qualified endpoint URL.
+        :type url: str
+        :rtype: dict, list, or None
+        :raises SaplingError: If the API responds with a non-2xx status code.
+        '''
+        resp = self.session.get(
+            url,
+            timeout=self.timeout,
+        )
+        return self._parse_response(resp)
 
     def edits(
         self,
@@ -1427,3 +1445,260 @@ class SaplingClient:
         if zero_retention is not None:
             data['zero_retention'] = zero_retention
         return self._request(url, data)
+
+    def ner(
+        self,
+        text,
+        types=None,
+    ):
+        '''
+        Extracts named entities (people, organizations, locations, dates, times,
+        money, percentages, quantities, products, events) with character spans.
+
+        :param text: Raw text to analyze (offsets index this exact string), up to
+            10,000 characters. Pass a list or tuple of 1-10 strings for a batch
+            request (sent as ``texts``; returns ``{'results': [...]}``).
+        :type text: str | list[str]
+        :param types: Optional list of entity types to recognize. Defaults to all
+            supported types.
+        :type types: list[str]
+        :rtype: dict
+        :return: Dict with ``entities`` (list of ``{text, type, start, end}``) and
+            ``types`` (sorted unique types found), or ``{'results': [...]}`` for
+            batch requests.
+        '''
+        url = self.url_endpoint + 'ner'
+        data = {'key': self.api_key}
+        if isinstance(text, (list, tuple)):
+            data['texts'] = list(text)
+        else:
+            data['text'] = text
+        if types is not None:
+            if (not isinstance(types, Iterable)
+                    or isinstance(types, (str, bytes, dict))):
+                raise TypeError('types must be a list of entity type names')
+            data['types'] = list(types)
+        return self._request(url, data)
+
+    def styleguide(
+        self,
+        text,
+        rules=None,
+        ruleset=None,
+    ):
+        '''
+        Checks text for compliance with inline style rules or a saved ruleset.
+
+        Provide exactly one of ``rules`` or ``ruleset``.
+
+        :param text: Text to check (markup is preserved so offsets index the
+            submitted text), up to 10,000 characters. Pass a list or tuple of
+            1-10 strings for a batch request (``{'results': [...]}``).
+        :type text: str | list[str]
+        :param rules: 1-20 inline rules, each a rule name string or
+            ``{'name': str, 'description': str}`` dict.
+        :type rules: list[str | dict]
+        :param ruleset: Name of a saved ruleset to check against in place of
+            inline rules.
+        :type ruleset: str
+        :raises ValueError: If neither or both of ``rules`` and ``ruleset`` are
+            provided.
+        :raises TypeError: If ``rules`` is not a list/tuple of rules.
+        :rtype: dict
+        :return: Dict with ``compliant`` (bool) and ``violations`` (list of
+            grounded violation dicts), or ``{'results': [...]}`` for batch
+            requests.
+        '''
+        if (rules is None) == (ruleset is None):
+            raise ValueError('provide exactly one of rules or ruleset')
+        url = self.url_endpoint + 'styleguide'
+        data = {'key': self.api_key}
+        if isinstance(text, (list, tuple)):
+            data['texts'] = list(text)
+        else:
+            data['text'] = text
+        if rules is not None:
+            if (not isinstance(rules, Iterable)
+                    or isinstance(rules, (str, bytes, dict))):
+                raise TypeError('rules must be a list of rule strings or '
+                                '{name, description} dicts')
+            data['rules'] = list(rules)
+        if ruleset is not None:
+            data['ruleset'] = ruleset
+        return self._request(url, data)
+
+    def inclusive(
+        self,
+        text,
+        categories=None,
+    ):
+        '''
+        Checks text for non-inclusive or biased wording and suggests neutral
+        alternatives.
+
+        :param text: Text to check (offsets index the exact submitted text), up
+            to 10,000 characters. Pass a list or tuple of 1-10 strings for a
+            batch request (``{'results': [...]}``).
+        :type text: str | list[str]
+        :param categories: Optional subset of categories to check
+            (``gender``, ``race_ethnicity``, ``disability``, ``age``,
+            ``lgbtq``, ``religion``, ``socioeconomic``, ``appearance``).
+        :type categories: list[str]
+        :rtype: dict
+        :return: Dict with ``inclusive`` (bool) and ``issues`` (list of
+            grounded issue dicts), or ``{'results': [...]}`` for batch requests.
+        '''
+        url = self.url_endpoint + 'inclusive'
+        data = {'key': self.api_key}
+        if isinstance(text, (list, tuple)):
+            data['texts'] = list(text)
+        else:
+            data['text'] = text
+        if categories is not None:
+            if (not isinstance(categories, Iterable)
+                    or isinstance(categories, (str, bytes, dict))):
+                raise TypeError('categories must be a list of category names')
+            data['categories'] = list(categories)
+        return self._request(url, data)
+
+    def source_match(
+        self,
+        text,
+        sources,
+        min_words=None,
+        exclude_quotes=None,
+    ):
+        '''
+        Compares ``text`` against caller-supplied sources (text or public URLs)
+        for verbatim passage overlap. Does not search the web.
+
+        :param text: Text to check (up to 50,000 characters). Offsets index this
+            exact string.
+        :type text: str
+        :param sources: 1-20 source dicts, each containing ``text`` or ``url``
+            and an optional ``id``.
+        :type sources: list[dict]
+        :param min_words: Shortest shared run of words reported (API default 8).
+        :type min_words: int
+        :param exclude_quotes: If True, ignore quoted passages and block quotes.
+        :type exclude_quotes: bool
+        :raises TypeError: If ``sources`` is not a list/tuple of source dicts.
+        :rtype: dict
+        :return: Dict with ``similarity`` and per-source matched spans.
+        '''
+        if (not isinstance(sources, Iterable)
+                or isinstance(sources, (str, bytes, dict))):
+            raise TypeError('sources must be a list of source dicts')
+        url = self.url_endpoint + 'source-match'
+        data = {
+            'key': self.api_key,
+            'text': text,
+            'sources': list(sources),
+        }
+        if min_words is not None:
+            data['min_words'] = min_words
+        if exclude_quotes is not None:
+            data['exclude_quotes'] = exclude_quotes
+        return self._request(url, data)
+
+    def jd_match(
+        self,
+        text,
+        job_description,
+    ):
+        '''
+        Measures keyword coverage and verbatim overlap between a resume and a
+        job description.
+
+        :param text: Resume plain text (up to 50,000 characters).
+        :type text: str
+        :param job_description: Job posting plain text (up to 20,000 characters).
+        :type job_description: str
+        :rtype: dict
+        :return: Dict with ``score``, ``level``, ``keyword_coverage``,
+            ``matched_keywords``, ``missing_keywords``, and ``copied_spans``.
+        '''
+        url = self.url_endpoint + 'jd-match'
+        data = {
+            'key': self.api_key,
+            'text': text,
+            'job_description': job_description,
+        }
+        return self._request(url, data)
+
+    def url_aidetect(
+        self,
+        url,
+        sent_scores=None,
+        score_string=None,
+        version=None,
+        lang=None,
+        zero_retention=None,
+    ):
+        '''
+        Fetches a public web page (or linked PDF/DOCX/text document) and scores
+        its main readable text for AI-generated content.
+
+        :param url: Public http(s) URL to fetch and score.
+        :type url: str
+        :param sent_scores: Include per-sentence scores (API default True).
+        :type sent_scores: bool
+        :param score_string: Include HTML-highlighted ``score_string``.
+        :type score_string: bool
+        :param version: Optional AI detector model version to pin.
+        :type version: str
+        :param lang: Optional ISO 639-1 language code (or ``auto``).
+        :type lang: str
+        :param zero_retention: If True, do not cache or retain the fetched text.
+        :type zero_retention: bool
+        :rtype: dict
+        :return: Same fields as :meth:`aidetect` plus ``source`` metadata.
+        '''
+        endpoint = self.url_endpoint + 'url-aidetect'
+        data = {
+            'key': self.api_key,
+            'url': url,
+        }
+        if sent_scores is not None:
+            data['sent_scores'] = sent_scores
+        if score_string is not None:
+            data['score_string'] = score_string
+        if version is not None:
+            data['version'] = version
+        if lang is not None:
+            data['lang'] = lang
+        if zero_retention is not None:
+            data['zero_retention'] = zero_retention
+        return self._request(endpoint, data)
+
+    def aidetect_models(self):
+        '''
+        Lists the AI detector model versions currently served by the API.
+
+        :rtype: dict
+        :return: Dict with ``default``, ``routes``, and ``models`` catalog.
+        '''
+        url = self.url_endpoint + 'aidetect/models'
+        return self._get(url)
+
+    def account_status(self):
+        '''
+        Checks whether this API key can currently make billable calls.
+
+        :rtype: dict
+        :return: Dict describing key status, ``blocked_reason`` (if blocked),
+            and ``retry_after``.
+        '''
+        url = self.url_endpoint + 'account/status'
+        return self._request(url, {'key': self.api_key})
+
+    def account_limits(self):
+        '''
+        Reads the rate limit, monthly quota, expiry, and spend limits for this
+        API key.
+
+        :rtype: dict
+        :return: Dict with bucket capacity, quota, and spend limit details.
+        '''
+        url = self.url_endpoint + 'account/limits'
+        return self._request(url, {'key': self.api_key})
