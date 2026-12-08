@@ -238,3 +238,58 @@ def test_missing_api_key_and_api_error():
     code, _, err = _run(['edits', 'Hello', '--api-key', API_KEY])
     assert code == EXIT_ERROR
     assert 'HTTP 429 (rate_limited)' in err
+
+
+@responses.activate
+def test_detect_text_sends_lang_version_and_zero_retention():
+    responses.add(
+        responses.POST,
+        BASE + 'aidetect',
+        json={'score': 0.2, 'verdict': 'human'},
+        status=200,
+    )
+    code, out, err = _run([
+        'detect', 'Sample prose.',
+        '--lang', 'de',
+        '--model-version', '20261202',
+        '--zero-retention',
+        '--api-key', API_KEY,
+    ])
+    assert code == EXIT_OK, err
+    body = json.loads(responses.calls[0].request.body)
+    assert body['text'] == 'Sample prose.'
+    assert body['lang'] == 'de'
+    assert body['version'] == '20261202'
+    assert body['zero_retention'] is True
+
+
+@responses.activate
+def test_eval_detect_sends_lang_version_and_zero_retention(tmp_path):
+    jsonl = tmp_path / 'sample.jsonl'
+    jsonl.write_text(
+        '\n'.join([
+            json.dumps({'text': 'AI text one', 'label': 'ai'}),
+            json.dumps({'text': 'Human text one', 'label': 'human'}),
+        ]),
+        encoding='utf-8',
+    )
+    responses.add(
+        responses.POST,
+        BASE + 'aidetect',
+        json={'results': [{'score': 0.9}, {'score': 0.1}]},
+        status=200,
+    )
+    code, _, err = _run([
+        'eval-detect', str(jsonl),
+        '--lang', 'fr',
+        '--model-version', '20261123',
+        '--zero-retention',
+        '--json',
+        '--api-key', API_KEY,
+    ])
+    assert code == EXIT_OK, err
+    body = json.loads(responses.calls[0].request.body)
+    assert body['texts'] == ['AI text one', 'Human text one']
+    assert body['lang'] == 'fr'
+    assert body['version'] == '20261123'
+    assert body['zero_retention'] is True
