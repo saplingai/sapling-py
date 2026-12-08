@@ -28,6 +28,9 @@ test = [
     "responses",
 ]
 
+[project.scripts]
+sapling = "sapling.cli:main"
+
 [project.urls]
 Homepage = "https://sapling.ai"
 Documentation = "https://sapling.readthedocs.io/"

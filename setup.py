@@ -36,6 +36,11 @@ def _legacy_setup_kwargs():
         'include_package_data': True,
         'python_requires': '>=3.7',
         'install_requires': ['requests'],
+        'entry_points': {
+            'console_scripts': [
+                'sapling=sapling.cli:main',
+            ],
+        },
         'extras_require': {
             'test': [
                 'pytest',
