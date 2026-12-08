@@ -105,6 +105,24 @@ report = client.plagiarism(
 It is `None` for responses without a string code. `SaplingError.status_code` and
 `SaplingError.body` still contain the HTTP status and raw response body.
 
+## Command-line interface
+
+Installing `sapling-py` also installs the `sapling` CLI (or run `python -m sapling`):
+
+```sh
+export SAPLING_API_KEY=<YOUR_API_KEY>
+
+sapling edits "Lets get started!" --auto-apply
+sapling detect --file essay.txt --fail-above 0.8
+sapling eval-detect dataset.jsonl --threshold 0.5 --json
+sapling pii "Email jane@example.com" --redact --fail-on-pii
+sapling chunk --file long-doc.txt --max-length 500
+sapling models   # no API key required
+```
+
+Flags like `--fail-above`, `--fail-on-pii`, `--fail-on-edits`, and `--fail-on-plagiarism`
+exit with status `2` when triggered, making the CLI easy to wire into CI checks.
+
 ## License
 
 Copyright 2024--present Sapling Intelligence, Inc.

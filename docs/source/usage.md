@@ -69,6 +69,27 @@ scores = client.quality(['First draft.', 'Second draft.'], sentence_scores=True)
 langs = client.langdetect(['Bonjour le monde', 'Hello world'])
 ```
 
+(cli)=
+Command-line interface
+----------------------
+
+Installing `sapling-py` installs the `sapling` command (also available via `python -m sapling`):
+
+```sh
+export SAPLING_API_KEY=<YOUR_API_KEY>
+
+sapling edits "Lets get started!" --auto-apply
+sapling detect --file essay.txt --fail-above 0.8
+sapling eval-detect dataset.jsonl --threshold 0.5 --json
+sapling pii "Email jane@example.com" --redact --fail-on-pii
+sapling chunk --file long-doc.txt --max-length 500
+sapling models
+```
+
+CI guard flags (`--fail-above`, `--fail-on-pii`, `--fail-on-edits`, `--fail-on-plagiarism`)
+exit with status `2` when triggered.
+
+
 (plagiarism)=
 Web plagiarism detection
 ------------------------
