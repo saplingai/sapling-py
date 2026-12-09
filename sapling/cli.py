@@ -161,6 +161,28 @@ def _load_eval_rows(path, text_col, label_col, limit):
     return rows
 
 
+# The AI detector accepts at most this many characters per request, summed over
+# a batch's texts.
+AIDETECT_MAX_REQUEST_CHARS = 200000
+
+
+def _eval_batches(rows, batch_size, max_chars=AIDETECT_MAX_REQUEST_CHARS):
+    '''Split rows into consecutive batches of at most batch_size rows whose texts
+    total at most max_chars. A row longer than max_chars goes alone.'''
+    batch = []
+    chars = 0
+    for row in rows:
+        size = len(row['text'])
+        if batch and (len(batch) >= batch_size or chars + size > max_chars):
+            yield batch
+            batch = []
+            chars = 0
+        batch.append(row)
+        chars += size
+    if batch:
+        yield batch
+
+
 def _cmd_eval_detect(args, out, stdin):
     del stdin
     client = _make_client(args)
@@ -172,8 +194,7 @@ def _cmd_eval_detect(args, out, stdin):
     scored = []
     latencies_ms = []
 
-    for start in range(0, len(rows), batch_size):
-        chunk = rows[start:start + batch_size]
+    for chunk in _eval_batches(rows, batch_size):
         texts = [item['text'] for item in chunk]
         kwargs = {'sent_scores': False}
         if args.lang:

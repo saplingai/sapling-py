@@ -139,6 +139,34 @@ def test_eval_detect_jsonl_and_csv(tmp_path):
 
 
 @responses.activate
+def test_eval_detect_splits_batches_at_the_request_character_limit(tmp_path):
+    # Ten 25,000-character rows are 250,000 characters: over the API's
+    # 200,000-character limit for one request, so they must not share one.
+    jsonl = tmp_path / 'long.jsonl'
+    jsonl.write_text(
+        '\n'.join(
+            json.dumps({'text': 'x' * 25000, 'label': 'human'}) for _ in range(10)
+        ),
+        encoding='utf-8',
+    )
+
+    def score_batch(request):
+        texts = json.loads(request.body)['texts']
+        if sum(len(t) for t in texts) > 200000:
+            return (400, {}, json.dumps({'msg': 'Texts too long'}))
+        return (200, {}, json.dumps({'results': [{'score': 0.1, 'verdict': 'human'}] * len(texts)}))
+
+    responses.add_callback(responses.POST, BASE + 'aidetect', callback=score_batch,
+                           content_type='application/json')
+    code, out, err = _run(['eval-detect', str(jsonl), '--json', '--api-key', API_KEY])
+    assert code == EXIT_OK, err
+    assert json.loads(out)['count'] == 10
+    sent = [json.loads(call.request.body)['texts'] for call in responses.calls]
+    assert len(sent) == 2
+    assert all(sum(len(t) for t in texts) <= 200000 for texts in sent)
+
+
+@responses.activate
 def test_pii_redact_stdin_and_fail_flag():
     responses.add(
         responses.POST,
