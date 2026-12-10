@@ -87,6 +87,25 @@ scores = client.quality(['First draft.', 'Second draft.'], sentence_scores=True)
 langs = client.langdetect(['Bonjour le monde', 'Hello world'])
 ```
 
+## Cleaning text
+
+`clean_text()` cleans text before you store it, index it or send it to an LLM. It removes
+invisible characters, normalizes unusual spaces and line endings, folds look-alike letters
+and ligatures, and reports each change. It also removes hidden payloads that an LLM reads but
+a person can't ("ASCII smuggling" in Unicode tag characters, or bytes in variation selectors
+after an emoji) and returns what they said in `hidden_messages`. Treat that text as untrusted.
+Unbilled and deterministic.
+
+```python
+result = client.clean_text('Pay\u200bPal p\u0430yment', punctuation=True)
+print(result['text'], result['counts'], result['hidden_messages'])
+```
+
+The options `invisible`, `whitespace`, `homoglyphs` and `ligatures` default to `True`, and
+`punctuation` (curly quotes, dashes and the ellipsis to ASCII) defaults to `False`. `start` in
+`hidden_messages` is an offset into your input in code points, the same as Python string
+indexes. See [Clean Text](https://sapling.ai/docs/api/clean-text/).
+
 ## Web plagiarism detection
 
 Check text against the public web for exact copies and lightly edited passages:

@@ -652,6 +652,69 @@ class SaplingClient:
             data['step_size'] = step_size
         return self._request(url, data)
 
+    def clean_text(
+        self,
+        text,
+        invisible=None,
+        whitespace=None,
+        homoglyphs=None,
+        ligatures=None,
+        punctuation=None,
+    ):
+        '''
+        Cleans text before you store it, index it or send it to an LLM. Removes invisible
+        characters and hidden payloads ("ASCII smuggling" in Unicode tag characters, or bytes
+        encoded in variation selectors after an emoji), normalizes unusual spaces and line
+        endings, and folds look-alike letters and ligatures. Each change is reported, and any
+        removed hidden payload is decoded into ``hidden_messages``; treat that text as
+        untrusted. Deterministic and not billed.
+
+        Each option is a boolean; leave it as None to use the API default.
+
+        :param text: Text to clean (up to 200,000 characters)
+        :type text: str
+        :param invisible: Remove invisible and format characters and hidden payloads.
+            Defaults to True.
+        :type invisible: bool
+        :param whitespace: Normalize unusual spaces, line endings and control characters.
+            Defaults to True.
+        :type whitespace: bool
+        :param homoglyphs: Fold look-alike letters from other alphabets to ASCII.
+            Defaults to True.
+        :type homoglyphs: bool
+        :param ligatures: Expand ligatures such as U+FB01 to their letters. Defaults to True.
+        :type ligatures: bool
+        :param punctuation: Straighten curly quotes, dashes and the ellipsis to ASCII.
+            Defaults to False.
+        :type punctuation: bool
+        :rtype: dict
+        :return:
+            - text: Cleaned text
+            - changed: Whether anything was changed
+            - counts: Number of changes per category (invisible, hidden, control, whitespace,
+              homoglyphs, ligatures, punctuation)
+            - changes: Distinct changes, most frequent first, each with code_point, name,
+              category, action, replacement and count
+            - hidden_messages: Decoded hidden payloads, each with kind, start (offset into
+              the input in code points) and text
+        '''
+        url = f'{self.url_endpoint}ingest/clean_text'
+        data = {
+            'key': self.api_key,
+            'text': text,
+        }
+        options = {
+            'invisible': invisible,
+            'whitespace': whitespace,
+            'homoglyphs': homoglyphs,
+            'ligatures': ligatures,
+            'punctuation': punctuation,
+        }
+        for name, value in options.items():
+            if value is not None:
+                data[name] = value
+        return self._request(url, data)
+
     def postprocess(
         self,
         text,
