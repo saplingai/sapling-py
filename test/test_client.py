@@ -553,3 +553,37 @@ def test_account_status_and_limits(client):
     assert _last_request_body() == {'key': API_KEY}
     assert client.account_limits() == {'monthly_quota': None}
     assert _last_request_body() == {'key': API_KEY}
+
+
+@responses.activate
+def test_clean_text_sends_only_given_options(client):
+    payload = {'text': 'PayPal', 'changed': True, 'counts': {'invisible': 1},
+               'changes': [], 'hidden_messages': []}
+    responses.add(responses.POST, BASE + 'ingest/clean_text', json=payload, status=200)
+    assert client.clean_text('Pay\u200bPal') == payload
+    assert _last_request_body() == {'key': API_KEY, 'text': 'Pay\u200bPal'}
+
+    # An explicit False is sent: it overrides a True default.
+    client.clean_text('x', invisible=False, punctuation=True)
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'x',
+        'invisible': False,
+        'punctuation': True,
+    }
+
+
+@responses.activate
+def test_clean_text_all_options(client):
+    responses.add(responses.POST, BASE + 'ingest/clean_text', json={}, status=200)
+    client.clean_text('x', invisible=True, whitespace=False, homoglyphs=True,
+                      ligatures=False, punctuation=False)
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'x',
+        'invisible': True,
+        'whitespace': False,
+        'homoglyphs': True,
+        'ligatures': False,
+        'punctuation': False,
+    }
