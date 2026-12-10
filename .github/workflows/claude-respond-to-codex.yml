@@ -43,13 +43,19 @@ jobs:
   claude:
     # Codex can finish by editing its summary, without submitting another review.
     # Ignore ordinary comments, our own summaries, and individual inline events.
+    # Codex edits that summary 2-3 times per push (running, then completed). Skip
+    # the running and clean states here: a job skipped by `if:` bills nothing, but
+    # a started job bills a full Actions minute even when its first step returns.
+    # An unrecognised state format still runs, and the first step decides.
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_review' &&
        contains(fromJSON('["chatgpt-codex-connector[bot]","gemini-code-assist[bot]"]'), github.event.review.user.login)) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null &&
        github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
-       contains(github.event.comment.body, '<!-- codex-pull-request-review-summary -->'))
+       contains(github.event.comment.body, '<!-- codex-pull-request-review-summary -->') &&
+       !contains(github.event.comment.body, '"status":"running"},"security_review"') &&
+       !contains(github.event.comment.body, '"has_unresolved_findings":false,"status":"completed"},"security_review"'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
