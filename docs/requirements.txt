@@ -16,7 +16,7 @@ Pygments==2.21.0
 PyYAML==6.0.4
 requests==2.34.2
 roman-numerals==4.1.0
-snowballstemmer==3.1.1
+snowballstemmer==3.2.1
 Sphinx==9.1.0
 sphinx_rtd_theme==3.1.0
 sphinxcontrib-applehelp==2.0.0
