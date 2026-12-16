@@ -47,7 +47,17 @@ def test_optional_params_only_sent_when_provided(client):
     responses.add(responses.POST, BASE + 'edits', json={'edits': []}, status=200)
     client.edits('hi')
     body = _last_request_body()
-    for absent in ('lang', 'variety', 'medical', 'advanced_edits', 'user_id', 'is_anon_user'):
+    for absent in (
+        'lang',
+        'variety',
+        'medical',
+        'advanced_edits',
+        'user_id',
+        'is_anon_user',
+        'include_error_categories',
+        'operations',
+        'ignore_edit_types',
+    ):
         assert absent not in body
     # auto_apply defaults to False and is always included
     assert body['auto_apply'] is False
@@ -587,3 +597,84 @@ def test_clean_text_all_options(client):
         'ligatures': False,
         'punctuation': False,
     }
+
+
+@responses.activate
+def test_edits_sends_filter_and_operation_options(client):
+    responses.add(responses.POST, BASE + 'edits', json={'edits': []}, status=200)
+    client.edits(
+        'Two  spaces here.',
+        session_id='s1',
+        include_error_categories=False,
+        operations=('double_spaces',),
+        ignore_edit_types=('grammar',),
+    )
+    body = _last_request_body()
+    assert body['include_error_categories'] is False
+    assert body['operations'] == ['double_spaces']
+    assert body['ignore_edit_types'] == ['grammar']
+
+    with pytest.raises(TypeError):
+        client.edits('Two  spaces.', operations='double_spaces')
+    with pytest.raises(TypeError):
+        client.edits('Two  spaces.', ignore_edit_types='grammar')
+
+
+@responses.activate
+def test_aidetect_sends_min_words_and_create_report(client):
+    responses.add(
+        responses.POST,
+        BASE + 'aidetect',
+        json={'score': 0.2, 'verdict': 'insufficient_text', 'report': None},
+        status=200,
+    )
+    client.aidetect('Short text.', min_words=50, create_report=True)
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'Short text.',
+        'min_words': 50,
+        'create_report': True,
+    }
+
+    client.aidetect('Short text.')
+    body = _last_request_body()
+    assert 'min_words' not in body
+    assert 'create_report' not in body
+
+
+@responses.activate
+def test_url_aidetect_sends_create_report(client):
+    responses.add(
+        responses.POST,
+        BASE + 'url-aidetect',
+        json={'score': 0.12, 'verdict': 'human', 'report': {'url': 'https://example.com/r/1'}},
+        status=200,
+    )
+    client.url_aidetect('https://example.com/post', create_report=True)
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'url': 'https://example.com/post',
+        'create_report': True,
+    }
+
+    client.url_aidetect('https://example.com/post')
+    assert 'create_report' not in _last_request_body()
+
+
+@responses.activate
+def test_account_status_include_service_improvement_query(client):
+    responses.add(
+        responses.POST,
+        BASE + 'account/status',
+        json={'api_access': True, 'training_opt_out': True},
+        status=200,
+    )
+    res = client.account_status(include_service_improvement=True)
+    assert res == {'api_access': True, 'training_opt_out': True}
+    assert responses.calls[-1].request.url == BASE + 'account/status?include_service_improvement=true'
+    assert _last_request_body() == {'key': API_KEY}
+
+    res2 = client.account_status(include_service_improvement=False)
+    assert res2 == {'api_access': True, 'training_opt_out': True}
+    assert responses.calls[-1].request.url == BASE + 'account/status'
+    assert _last_request_body() == {'key': API_KEY}
