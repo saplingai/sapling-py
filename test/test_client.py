@@ -36,6 +36,51 @@ def test_edits_returns_json_and_sends_key(client):
 
 
 @responses.activate
+def test_spellcheck_returns_json_and_sends_body(client):
+    responses.add(
+        responses.POST,
+        BASE + 'spellcheck',
+        json={'edits': [{'replacement': 'hello'}]},
+        status=200,
+    )
+    result = client.spellcheck('helo', session_id='s1')
+    assert result == {'edits': [{'replacement': 'hello'}]}
+    assert _last_request_body() == {
+        'key': API_KEY,
+        'text': 'helo',
+        'session_id': 's1',
+        'auto_apply': False,
+    }
+
+
+@responses.activate
+def test_spellcheck_sends_optional_fields(client):
+    responses.add(responses.POST, BASE + 'spellcheck', json={'edits': []}, status=200)
+    client.spellcheck(
+        'helo',
+        session_id='s1',
+        min_length=2,
+        multiple_edits=True,
+        lang='de',
+        variety='gb-variety',
+        user_data={'dictionary': ['Sapling']},
+        user_id='u1',
+        is_anon_user=False,
+    )
+    body = _last_request_body()
+    assert body['min_length'] == 2
+    assert body['multiple_edits'] is True
+    assert body['lang'] == 'de'
+    assert body['variety'] == 'gb-variety'
+    assert body['user_data'] == {'dictionary': ['Sapling']}
+    assert body['user_id'] == 'u1'
+    assert body['is_anon_user'] is False
+    assert 'include_error_categories' not in body
+    assert 'operations' not in body
+    assert 'ignore_edit_types' not in body
+
+
+@responses.activate
 def test_edits_uses_default_session_id(client):
     responses.add(responses.POST, BASE + 'edits', json={'edits': []}, status=200)
     client.edits('hi')

@@ -426,18 +426,6 @@ class SaplingClient:
             data['user_id'] = user_id
         if is_anon_user is not None:
             data['is_anon_user'] = is_anon_user
-        if include_error_categories is not None:
-            data['include_error_categories'] = include_error_categories
-        if operations is not None:
-            if (not isinstance(operations, Iterable)
-                    or isinstance(operations, (str, bytes, dict))):
-                raise TypeError('operations must be a list of operation strings')
-            data['operations'] = list(operations)
-        if ignore_edit_types is not None:
-            if (not isinstance(ignore_edit_types, Iterable)
-                    or isinstance(ignore_edit_types, (str, bytes, dict))):
-                raise TypeError('ignore_edit_types must be a list of edit type strings')
-            data['ignore_edit_types'] = list(ignore_edit_types)
 
         return self._request(url, data)
 
