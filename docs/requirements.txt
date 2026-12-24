@@ -13,7 +13,7 @@ mdurl==0.1.2
 myst-parser==5.1.0
 packaging==26.4
 Pygments==2.21.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 requests==2.34.2
 roman-numerals==4.1.0
 snowballstemmer==3.2.1
