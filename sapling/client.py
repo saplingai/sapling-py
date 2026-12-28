@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from collections.abc import Iterable
 
@@ -44,6 +45,9 @@ class SaplingClient:
     :param pathname: Pathname override for SDK and self-hosted deployments as well as version requirements.
         Leading and trailing slashes are optional.
     :type pathname: str
+    :param on_rate_limit: Optional callback receiving a dict of per-response rate-limit
+        information, including on HTTP 429. Called only when limit headers are present.
+    :type on_rate_limit: callable
     '''
 
     def __init__(
@@ -52,8 +56,10 @@ class SaplingClient:
         timeout=120,
         hostname=None,
         pathname=None,
+        on_rate_limit=None,
     ):
         self.api_key = api_key
+        self.on_rate_limit = on_rate_limit
         self.timeout = timeout
         self.hostname = (hostname or 'https://api.sapling.ai').rstrip('/')
         path = (pathname or '/api/v1/').strip('/')
@@ -61,6 +67,34 @@ class SaplingClient:
         self.url_endpoint = self.hostname + self.pathname
         self.default_session_id = str(uuid.uuid4())
         self.session = requests.Session()
+
+    def _report_rate_limit(self, resp, url):
+        if self.on_rate_limit is None:
+            return
+        try:
+            limit = int(resp.headers['X-RateLimit-Limit'])
+            remaining = int(resp.headers['X-RateLimit-Remaining'])
+            reset = int(resp.headers['X-RateLimit-Reset'])
+        except (KeyError, ValueError, TypeError):
+            return
+        if not 0 <= remaining <= limit or reset < 0:
+            return
+        # Report only the route, never a request URL, feedback ID, key or text.
+        route = url[len(self.url_endpoint):].split('?')[0]
+        if route.startswith(('edits/', 'complete/')):
+            route = route.split('/')[0]
+        try:
+            self.on_rate_limit({
+                'endpoint': route,
+                'status': resp.status_code,
+                'limit': limit,
+                'remaining': remaining,
+                'used': limit - remaining,
+                'reset_seconds': reset,
+            })
+        except Exception:
+            # An observer failure must not make a billable success look retryable.
+            logging.getLogger(__name__).warning('Rate-limit callback failed')
 
     def _parse_response(self, resp):
         if not 200 <= resp.status_code < 300:
@@ -88,6 +122,7 @@ class SaplingClient:
             json=data,
             timeout=self.timeout,
         )
+        self._report_rate_limit(resp, url)
         return self._parse_response(resp)
 
     def _get(self, url):
@@ -103,6 +138,7 @@ class SaplingClient:
             url,
             timeout=self.timeout,
         )
+        self._report_rate_limit(resp, url)
         return self._parse_response(resp)
 
     def edits(

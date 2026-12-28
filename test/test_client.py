@@ -738,3 +738,47 @@ def test_analysis_and_usage(client, method, path, params, result):
     responses.add(responses.POST, BASE + path, json=result)
     assert getattr(client, method)(**params) == result
     assert _last_request_body() == {'key': API_KEY, **params}
+
+
+LIMIT_HEADERS = {
+    'x-ratelimit-limit': '1000', 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '30',
+}
+
+
+@responses.activate
+def test_rate_limit_reports_success_and_throttle_without_request_data():
+    samples = []
+    client = SaplingClient(API_KEY, on_rate_limit=samples.append)
+    for status in (200, 429):
+        responses.add(responses.POST, BASE + 'statistics', status=status,
+                      headers=LIMIT_HEADERS, json={'status': status})
+    assert client.statistics('private') == {'status': 200}
+    with pytest.raises(SaplingError) as exc:
+        client.statistics('private')
+    assert exc.value.status_code == 429
+    assert samples == [
+        {'endpoint': 'statistics', 'status': status, 'limit': 1000, 'remaining': 0,
+         'used': 1000, 'reset_seconds': 30}
+        for status in (200, 429)
+    ]
+
+
+@responses.activate
+def test_rate_limit_omits_missing_or_bad_headers():
+    samples = []
+    client = SaplingClient(API_KEY, on_rate_limit=samples.append)
+    for headers in ({}, {**LIMIT_HEADERS, 'X-RateLimit-Reset': 'bad'},
+                    {**LIMIT_HEADERS, 'X-RateLimit-Remaining': '1001'}):
+        responses.add(responses.GET, BASE + 'aidetect/models', headers=headers, json={})
+        assert client.aidetect_models() == {}
+    assert not samples
+
+
+@responses.activate
+def test_observer_failure_preserves_response():
+    def broken(sample):
+        raise RuntimeError()
+
+    client = SaplingClient(API_KEY, on_rate_limit=broken)
+    responses.add(responses.GET, BASE + 'aidetect/models', headers=LIMIT_HEADERS, json={})
+    assert client.aidetect_models() == {}

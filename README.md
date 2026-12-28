@@ -83,6 +83,22 @@ usage = client.api_usage(start_days_back=6, end_days_back=0)
 print(usage['total_characters'], usage['by_endpoint'])
 ```
 
+### Monitor throttling
+
+```python
+def report(sample):
+    print(sample['endpoint'], sample['used'], sample['remaining'], sample['reset_seconds'])
+
+client = SaplingClient(api_key=API_KEY, on_rate_limit=report)
+client.statistics('How are you?')
+```
+
+The callback runs when a response has valid [rate-limit headers](https://sapling.ai/docs/rate_limits/#rate-limit-headers),
+including before a 429 raises `SaplingError`. It receives the endpoint, HTTP `status`,
+character `limit`, `remaining`, `used` and seconds until full refill. Repeated requests
+can consume capacity even when billing deduplicates them. Capacity refills continuously,
+so `used` is a snapshot for this key and endpoint. Never sum these readings to estimate a bill.
+
 Here's some more information on [request options and response structure](https://sapling.ai/docs/api/edits-overview).
 
 ## Batch requests
