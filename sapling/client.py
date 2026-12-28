@@ -1835,3 +1835,49 @@ class SaplingClient:
         '''
         url = self.url_endpoint + 'account/limits'
         return self._request(url, {'key': self.api_key})
+
+    def statistics(self, text, lang=None):
+        '''
+        Counts words and sentences and estimates reading time and readability.
+
+        :param text: Document to analyze.
+        :type text: str
+        :param lang: Language for readability formulas, or ``auto`` to detect it.
+        :type lang: str
+        :rtype: dict
+        :return: Counts, reading time, language and readability scores.
+        '''
+        data = {'key': self.api_key, 'text': text}
+        if lang is not None:
+            data['lang'] = lang
+        return self._request(self.url_endpoint + 'statistics', data)
+
+    def thesaurus(self, query):
+        '''
+        Finds synonyms and related terms.
+
+        :param query: Term to look up. Only the first 100 characters are used.
+        :type query: str
+        :rtype: dict
+        :return: Synonyms and scored neighbors.
+        '''
+        data = {'key': self.api_key, 'query': query}
+        return self._request(self.url_endpoint + 'thesaurus', data)
+
+    def api_usage(self, start_days_back=None, end_days_back=None):
+        '''
+        Retrieves usage, cost and quota for an inclusive reporting window.
+
+        :param start_days_back: Days ago to start, defaulting to the start of this month.
+        :type start_days_back: int
+        :param end_days_back: Days ago to end, defaulting to today (0).
+        :type end_days_back: int
+        :rtype: dict
+        :return: Usage totals and breakdowns by endpoint, key and time period.
+        '''
+        data = {'key': self.api_key}
+        if start_days_back is not None:
+            data['start_days_back'] = start_days_back
+        if end_days_back is not None:
+            data['end_days_back'] = end_days_back
+        return self._request(self.url_endpoint + 'reporting/api_usage', data)

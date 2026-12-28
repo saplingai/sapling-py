@@ -723,3 +723,18 @@ def test_account_status_include_service_improvement_query(client):
     assert res2 == {'api_access': True, 'training_opt_out': True}
     assert responses.calls[-1].request.url == BASE + 'account/status'
     assert _last_request_body() == {'key': API_KEY}
+
+
+@pytest.mark.parametrize('method,path,params,result', [
+    ('statistics', 'statistics', {'text': 'Hi'}, {'words': 1}),
+    ('statistics', 'statistics', {'text': 'Bonjour', 'lang': 'auto'}, {'lang': 'fr'}),
+    ('thesaurus', 'thesaurus', {'query': 'pet'}, {'neighbors': [[0.8, 'dog']]}),
+    ('api_usage', 'reporting/api_usage', {}, {'total_characters': 10}),
+    ('api_usage', 'reporting/api_usage', {'start_days_back': 0, 'end_days_back': 0},
+     {'total_characters': 0}),
+])
+@responses.activate
+def test_analysis_and_usage(client, method, path, params, result):
+    responses.add(responses.POST, BASE + path, json=result)
+    assert getattr(client, method)(**params) == result
+    assert _last_request_body() == {'key': API_KEY, **params}
