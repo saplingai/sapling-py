@@ -1302,9 +1302,10 @@ class SaplingClient:
 
         :param text: Text to scan for PII.
         :type text: str
-        :param types: Optional list of PII types to detect. Defaults to all types:
-            ``email``, ``phone``, ``ssn``, ``credit_card``, ``ip_address``, ``iban``,
-            ``us_bank_routing``.
+        :param types: Optional list of PII types to detect. Defaults to ``email``,
+            ``phone``, ``ssn``, ``credit_card``, ``ip_address``, ``iban`` and
+            ``us_bank_routing``. ``secret`` (API keys, access tokens, signed JWTs and
+            PEM private keys) is only detected when listed.
         :type types: list[str]
         :param redact: If True, the response also includes ``redacted_text`` with every
             detected entity replaced by a placeholder such as ``[EMAIL]``.
