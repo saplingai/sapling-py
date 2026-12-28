@@ -71,6 +71,18 @@ The result should be an array of edits of this form:
 
 Get a production key by following [this documentation](https://sapling.ai/docs/api/api-access).
 
+### Text analysis and usage
+
+```python
+stats = client.statistics('How are you?', lang='auto')
+print(stats['words'], stats['reading_time_sec'])
+print(client.thesaurus('pet')['synonyms'])
+
+# Today and the six preceding days. Omit both arguments for month to date.
+usage = client.api_usage(start_days_back=6, end_days_back=0)
+print(usage['total_characters'], usage['by_endpoint'])
+```
+
 Here's some more information on [request options and response structure](https://sapling.ai/docs/api/edits-overview).
 
 ## Batch requests
