@@ -149,6 +149,30 @@ CI guard flags (`--fail-above`, `--fail-on-pii`, `--fail-on-edits`, `--fail-on-p
 exit with status `2` when triggered.
 
 
+### Reproduce a detector evaluation
+
+Run `sapling models --json` and look for `supports_strict_version: true`. Choose a
+`pinnable` model appropriate for your data and record its exact version alongside
+your dataset and threshold. Reuse that value when you repeat the evaluation.
+
+```sh
+sapling eval-detect dataset.jsonl --model-version "$MODEL_VERSION" --strict-version --json
+```
+
+The same option works with `sapling detect`. In Python, use
+`client.aidetect(text, version=model_version, strict_version=True)` for one text
+or a batch, or `client.url_aidetect(url, version=model_version, strict_version=True)`.
+
+Strict mode checks server support before sending input and reuses a positive
+check for up to 60 seconds. A server that supports strict pins rejects an unavailable
+version with `SaplingError.code == 'aidetect_version_unavailable'`. The client
+raises `ValueError` for missing support or an unverified result. It verifies every
+returned version, including in batches. A mismatch after scoring may still incur
+a charge. The CLI exits 1 without a partial evaluation on these errors.
+A pin overrides automatic language routing. Check `language_supported` on each
+result. A value of `false` means the pin is unsuitable for the detected language.
+Omit strict mode to keep normal routing and fallback behavior.
+
 ### Review writing in CI
 
 ```sh

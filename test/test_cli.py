@@ -185,6 +185,65 @@ def test_detect_text_url_and_fail_above():
 
 
 @responses.activate
+def test_eval_detect_strict_verifies_batches_and_last_single(tmp_path):
+    dataset = tmp_path / 'drafts.csv'
+    dataset.write_text('text\nFirst\nSecond\nThird\n', encoding='utf-8')
+    result = {'score': 0.25, 'version': 'v1', 'language_supported': False}
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'aidetect', json={'results': [result, result]})
+    responses.add(responses.POST, BASE + 'aidetect', json=result)
+    args = ['eval-detect', str(dataset), '--model-version', 'v1', '--strict-version',
+            '--batch-size', '2', '--json', '--api-key', API_KEY]
+    code, out, err = _run(args)
+    assert code == EXIT_OK and not err
+    summary = json.loads(out)
+    assert summary['count'] == 3 and summary['strict_version'] and summary['version'] == 'v1'
+    assert all(row['language_supported'] is False for row in summary['results'])
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'POST']
+    assert all(json.loads(call.request.body)['strict_version'] is True
+               for call in list(responses.calls)[1:])
+
+    responses.replace(responses.POST, BASE + 'aidetect', json={'results': [result, result]})
+    responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.3, 'version': 'v2'})
+    code, out, err = _run(args)
+    assert code == EXIT_ERROR and not out and 'strict_version' in err
+
+
+@pytest.mark.parametrize('args,path', [
+    (['Example.'], 'aidetect'), (['--url', 'https://example.org'], 'url-aidetect'),
+])
+@responses.activate
+def test_detect_requires_model_version_and_verifies_strict_pin(args, path):
+    cmd = ['detect', '--strict-version', '--api-key', API_KEY] + args
+    code, out, err = _run(cmd)
+    assert code == EXIT_ERROR and not out and 'version' in err and not responses.calls
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + path,
+                  json={'score': 0.19, 'version': 'v1', 'language_supported': False})
+    code, out, err = _run(cmd + ['--model-version', 'v1'])
+    assert code == EXIT_OK and not err and 'version=v1' in out
+    assert 'does not support the detected language' in out
+    assert json.loads(responses.calls[-1].request.body)['strict_version'] is True
+
+
+@responses.activate
+def test_strict_eval_warnings_and_missing_score(tmp_path):
+    dataset = tmp_path / 'drafts.csv'
+    dataset.write_text('text\nExample.\n', encoding='utf-8')
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'aidetect',
+                  json={'version': 'v1', 'score': 0.12, 'language_supported': False})
+    responses.add(responses.POST, BASE + 'aidetect', json={'version': 'v1'})
+    args = ['eval-detect', str(dataset), '--model-version', 'v1', '--strict-version',
+            '--api-key', API_KEY]
+    code, out, err = _run(args)
+    assert code == EXIT_OK and not err
+    assert 'verified detector version=v1' in out and 'unsupported language' in out
+    code, out, err = _run(args)
+    assert code == EXIT_ERROR and not out and 'score' in err
+
+
+@responses.activate
 def test_eval_detect_jsonl_and_csv(tmp_path):
     jsonl = tmp_path / 'sample.jsonl'
     jsonl.write_text(

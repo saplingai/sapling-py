@@ -196,6 +196,92 @@ def test_accept_complete_sends_string_session_id(client):
 
 
 @responses.activate
+def test_strict_detector_reuses_only_supported_catalog(client, monkeypatch):
+    now = [10]
+    monkeypatch.setattr('sapling.client.time.monotonic', lambda: now[0])
+    models = BASE + 'aidetect/models'
+    responses.add(responses.GET, models, json={'supports_strict_version': True})
+    result = {'score': 0.17, 'version': 'model-a', 'language_supported': False}
+    responses.add(responses.POST, BASE + 'aidetect', json={'results': [result] * 2})
+    responses.add(responses.POST, BASE + 'url-aidetect', json=result)
+    assert client.aidetect(('A', 'B'), version='model-a', strict_version=True,
+                           zero_retention=True) == {'results': [result] * 2}
+    assert _last_request_body() == {
+        'key': API_KEY, 'texts': ['A', 'B'], 'version': 'model-a', 'strict_version': True,
+        'zero_retention': True,
+    }
+    url = 'https://example.org/post'
+    assert client.url_aidetect(url, version='model-a', strict_version=True) == result
+    assert _last_request_body() == {
+        'key': API_KEY, 'url': url, 'version': 'model-a', 'strict_version': True,
+    }
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'POST']
+    now[0] += 60
+    responses.replace(responses.GET, models, json={'supports_strict_version': False})
+    with pytest.raises(ValueError, match='support'):
+        client.aidetect('A', version='model-a', strict_version=True)
+    assert len(responses.calls) == 4
+
+
+@pytest.mark.parametrize('catalog', [{}, {'supports_strict_version': 'true'}])
+@responses.activate
+def test_strict_detector_requires_compatible_server_before_sending_input(catalog):
+    client = SaplingClient(API_KEY, hostname='https://example.org/', pathname='custom')
+    models = 'https://example.org/custom/aidetect/models'
+    responses.add(responses.GET, models, json=catalog)
+    with pytest.raises(ValueError, match='support'):
+        client.url_aidetect('https://example.org/post', version='v1', strict_version=True)
+    assert len(responses.calls) == 1
+    req = responses.calls[0].request
+    assert req.url == models and req.body is None and 'Authorization' not in req.headers
+
+
+@responses.activate
+def test_strict_detector_validates_arguments_before_network(client):
+    for version in (None, '   ', ' v1', 123):
+        with pytest.raises(ValueError, match='version'):
+            client.aidetect('A', version=version, strict_version=True)
+    with pytest.raises(TypeError, match='boolean'):
+        client.aidetect('A', version='v1', strict_version='false')
+    assert not responses.calls
+
+
+@pytest.mark.parametrize('text,reply', [
+    ('A', {'version': 'another'}),
+    ('A', {'score': 0.25}),
+    (['A', 'B'], {'results': [{'version': 'v1'}, {'version': 'v2'}]}),
+    (['A', 'B'], {'results': [{'version': 'v1'}]}),
+    (['A', 'B'], {}),
+])
+@responses.activate
+def test_strict_detector_rejects_unverified_results(client, text, reply):
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'aidetect', json=reply)
+    with pytest.raises(ValueError, match='strict_version'):
+        client.aidetect(text, version='v1', strict_version=True)
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_strict_detector_preserves_api_error_and_default_fallback(client):
+    fallback = {'version': 'v2', 'score': 0.8, 'warning': 'retired version'}
+    responses.add(responses.POST, BASE + 'aidetect', json=fallback)
+    responses.add(responses.POST, BASE + 'aidetect', json=fallback)
+    assert client.aidetect('A', version='v1') == fallback
+    assert _last_request_body() == {'key': API_KEY, 'text': 'A', 'version': 'v1'}
+    assert client.aidetect('A', version='v1', strict_version=False) == fallback
+    assert _last_request_body()['strict_version'] is False
+
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'aidetect', status=400,
+                  json={'code': 'aidetect_version_unavailable'})
+    with pytest.raises(SaplingError) as exc:
+        client.aidetect('A', version='v1', strict_version=True)
+    assert exc.value.code == 'aidetect_version_unavailable'
+    assert len(responses.calls) == 4
+
+
+@responses.activate
 def test_aidetect_error_includes_body(client):
     '''Regression: aidetect previously never interpolated resp.text.'''
     responses.add(responses.POST, BASE + 'aidetect', json={'msg': 'boom'}, status=500)
