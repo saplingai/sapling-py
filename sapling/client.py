@@ -1,10 +1,13 @@
 import json
 import logging
 import ntpath
+import time
 import uuid
 from collections.abc import Iterable
 
 import requests
+
+from . import _bulk
 
 
 def _styleguide_rules(rules):
@@ -21,10 +24,10 @@ class SaplingError(Exception):
     :ivar body: Raw response body returned by the API (may be empty).
     '''
 
-    def __init__(self, status_code, body=None):
+    def __init__(self, status_code, body=None, *, include_body=True):
         self.status_code = status_code
         self.body = body
-        super().__init__(f'HTTP {status_code}: {body}')
+        super().__init__(f'HTTP {status_code}: {body}' if include_body else f'HTTP {status_code}')
 
     @property
     def code(self):
@@ -88,6 +91,8 @@ class SaplingClient:
             return
         # Report only the route, never a request URL, feedback ID, key or text.
         route = url[len(self.url_endpoint):].split('?')[0]
+        if route.startswith('aidetect/bulk/'):
+            route = 'aidetect/bulk/results' if route.endswith('/results') else 'aidetect/bulk'
         if route.startswith(('edits/', 'complete/')):
             route = route.split('/')[0]
         try:
@@ -103,9 +108,9 @@ class SaplingClient:
             # An observer failure must not make a billable success look retryable.
             logging.getLogger(__name__).warning('Rate-limit callback failed')
 
-    def _parse_response(self, resp):
+    def _parse_response(self, resp, *, include_error_body=True):
         if not 200 <= resp.status_code < 300:
-            raise SaplingError(resp.status_code, resp.text)
+            raise SaplingError(resp.status_code, resp.text, include_body=include_error_body)
         if not resp.content:
             return None
         try:
@@ -124,7 +129,8 @@ class SaplingClient:
         request.headers['Authorization'] = f'Bearer {self.api_key}'
         return request
 
-    def _request(self, url, data, *, method='POST', upload=None):
+    def _request(self, url, data, *, method='POST', upload=None, bearer=False, params=None,
+                 timeout=None):
         '''
         Sends JSON or a multipart upload and returns the parsed JSON body.
 
@@ -133,22 +139,28 @@ class SaplingClient:
         :param data: JSON-serializable request body.
         :type data: dict
         :param upload: Optional (filename, bytes) pair for a multipart request.
+        :param bearer: Send the key as a bearer token, disable redirects and
+            omit error bodies from the exception message. The body is still
+            available through ``SaplingError.body`` for private inspection.
+        :param params: Optional query parameters.
+        :param timeout: Optional timeout override for a bounded poll.
         :rtype: dict, list, or None
         :raises SaplingError: If the API responds with a non-2xx status code.
         '''
-        if upload is None:
-            options = {'json': data}
-        else:
+        options = {}
+        if bearer or upload is not None:
             # A redirect can replay both the private key and the document.
-            options = {
-                'auth': self._bearer_auth,
-                'data': {'jsonParams': json.dumps(data)},
-                'files': {'file': upload},
-                'allow_redirects': False,
-            }
-        resp = self.session.request(method, url, timeout=self.timeout, **options)
+            options.update(auth=self._bearer_auth, allow_redirects=False)
+        if upload is not None:
+            options.update(data={'jsonParams': json.dumps(data)}, files={'file': upload})
+        elif data is not None:
+            options['json'] = data
+        if params is not None:
+            options['params'] = params
+        timeout = self.timeout if timeout is None else timeout
+        resp = self.session.request(method, url, timeout=timeout, **options)
         self._report_rate_limit(resp, url)
-        return self._parse_response(resp)
+        return self._parse_response(resp, include_error_body=not bearer)
 
     def _get(self, url, *, auth=None):
         '''
@@ -2035,6 +2047,145 @@ class SaplingClient:
         '''
         url = self.url_endpoint + 'aidetect/models'
         return self._get(url)
+
+    def aidetect_bulk(self, items, *, idempotency_key=None, version=None, strict_version=None,
+                      lang=None, sent_scores=None, callback_url=None):
+        '''
+        Queue one paid asynchronous detector job. Text is temporarily stored while
+        queued. For zero retention use :meth:`aidetect` instead.
+
+        :param items: Ordered iterable of 1–1,000 dicts with nonblank ``text``
+            and an optional unique ``id`` (up to 128 characters). Maximum 200,000
+            characters per text and 1,000,000 total.
+        :param idempotency_key: Optional opaque submission key. Save a random UUID
+            before submitting. A repeat must use the same API key, items in order
+            and options while the job exists. After expiry it can queue a new job.
+        :type idempotency_key: str
+        :param version: Detector model version.
+        :type version: str
+        :param strict_version: Require the exact version for every successful item.
+        :type strict_version: bool
+        :param lang: Language code or ``auto``.
+        :type lang: str
+        :param sent_scores: Include sentence scores in each result.
+        :type sent_scores: bool
+        :param callback_url: Optional public HTTPS completion callback. Save
+            ``callback.secret`` privately from the original response. A replay
+            cannot recover the secret.
+        :type callback_url: str
+        :raises ValueError: Invalid input, unsupported option or unverified receipt.
+        :raises SaplingError: HTTP failure, including a 409 idempotency conflict.
+        :return: Job status including ``bulk_id`` and, for keyed submissions,
+            ``idempotency_replayed``. The client never retries submission.
+        :rtype: dict
+        '''
+        self._require_bearer_key()
+        data = _bulk.submission(items, idempotency_key=idempotency_key, version=version,
+                                strict_version=strict_version, lang=lang,
+                                sent_scores=sent_scores, callback_url=callback_url)
+        if idempotency_key is not None or strict_version:
+            # A retired pin can still recover a previous job. Check capabilities
+            # here and let the server decide whether the job already exists.
+            _bulk.check_capabilities(self.aidetect_models(), data)
+        job = self._request(self.url_endpoint + 'aidetect/bulk', data, bearer=True)
+        _bulk.check_receipt(job, data)
+        return job
+
+    def _bulk_status(self, bulk_id, timeout=None):
+        self._require_bearer_key()
+        identifier = _bulk.job_id(bulk_id)
+        url = self.url_endpoint + 'aidetect/bulk/' + identifier
+        job = self._request(url, None, method='GET', bearer=True, timeout=timeout)
+        _bulk.check_status(job, identifier)
+        return job
+
+    def aidetect_bulk_status(self, bulk_id):
+        '''
+        Read an existing job without submitting any documents.
+
+        :param bulk_id: Job UUID from :meth:`aidetect_bulk`.
+        :type bulk_id: str
+        :return: Status, progress counts and expiry time.
+        :rtype: dict
+        '''
+        return self._bulk_status(bulk_id)
+
+    def wait_for_aidetect_bulk(self, bulk_id, *, timeout=300, poll_interval=5):
+        '''
+        Poll an existing job until it finishes. HTTP errors propagate immediately.
+        Resume with the same job ID after a timeout. This method never submits a job.
+
+        :param bulk_id: Job UUID from :meth:`aidetect_bulk`.
+        :param timeout: Positive polling budget in seconds (default 300).
+        :param poll_interval: Positive delay in seconds between reads (default 5).
+        :raises TimeoutError: Polling budget exhausted before completion.
+        :return: Final status, including ``partial`` or ``failed`` jobs.
+        :rtype: dict
+        '''
+        _bulk.check_seconds(timeout, 'timeout')
+        _bulk.check_seconds(poll_interval, 'poll_interval')
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('bulk polling timed out. Resume with the same bulk_id')
+            budget = remaining if self.timeout is None else min(remaining, self.timeout)
+            job = self._bulk_status(bulk_id, timeout=budget)
+            if job['status'] in _bulk.TERMINAL:
+                return job
+            time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
+
+    def aidetect_bulk_results(self, bulk_id, *, offset=0, limit=100, expected_version=None):
+        '''
+        Fetch one page of results, including failed or still-queued items.
+
+        :param bulk_id: Job UUID from :meth:`aidetect_bulk`.
+        :param offset: Zero-based starting item index.
+        :param limit: Page size from 1 to 1,000.
+        :param expected_version: Additionally verify successful results against
+            this pin when resuming. Strict jobs automatically verify their pin.
+        :raises ValueError: Unverified page, item order or version.
+        :return: Page with ordered ``items`` including the original ``index`` and ``id``.
+            Results and errors can include private data.
+        :rtype: dict
+        '''
+        self._require_bearer_key()
+        identifier = _bulk.job_id(bulk_id)
+        _bulk.check_page(offset, limit, expected_version)
+        url = self.url_endpoint + 'aidetect/bulk/' + identifier + '/results'
+        page = self._request(url, None, method='GET', bearer=True,
+                             params={'offset': offset, 'limit': limit})
+        _bulk.check_results(page, identifier, offset, limit, expected_version)
+        return page
+
+    def iter_aidetect_bulk_results(self, bulk_id, *, offset=0, page_size=100,
+                                   expected_version=None):
+        '''
+        Stream a finished job one verified page at a time, including failed rows.
+        Save each processed index and resume with the next offset after interruption.
+
+        :param bulk_id: Job UUID from :meth:`aidetect_bulk`.
+        :param offset: First zero-based index to read.
+        :param page_size: Items per page from 1 to 1,000 (default 100).
+        :param expected_version: Optional pin to verify as in :meth:`aidetect_bulk_results`.
+        :raises ValueError: Job still in progress or inconsistent pages.
+        :yields: Original item dicts including index, optional id, status and result or error.
+        '''
+        snapshot = None
+        while True:
+            page = self.aidetect_bulk_results(bulk_id, offset=offset, limit=page_size,
+                                              expected_version=expected_version)
+            if page['status'] not in _bulk.TERMINAL:
+                raise _bulk.BulkError('bulk job is still processing. Resume with the same bulk_id')
+            current = (page['total_items'], page['status'], page.get('strict_version'),
+                       page.get('version'))
+            if snapshot is not None and current != snapshot:
+                raise _bulk.BulkError('bulk job changed between pages')
+            snapshot = current
+            yield from page['items']
+            offset += len(page['items'])
+            if offset >= page['total_items']:
+                return
 
     def account_status(self, include_service_improvement=None):
         '''
