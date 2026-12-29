@@ -8,6 +8,7 @@ from sapling.cli import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK, main
 
 API_KEY = 'a' * 32
 BASE = 'https://api.sapling.ai/api/v1/'
+DETECTOR_BILLING = 'https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing'
 
 
 def _run(argv, env=None, stdin_text=None):
@@ -448,6 +449,73 @@ def test_missing_api_key_and_api_error():
     code, _, err = _run(['edits', 'Hello', '--api-key', API_KEY])
     assert code == EXIT_ERROR
     assert 'HTTP 429 (rate_limited)' in err
+
+
+@pytest.mark.parametrize('mode', ['text', 'url', 'eval'])
+@responses.activate
+def test_detector_payment_required_gives_safe_hosted_guidance(tmp_path, mode):
+    dataset = tmp_path / 'private.csv'
+    dataset.write_text('text\nprivate\n', encoding='utf-8')
+    args = {
+        'text': ['detect', 'private'],
+        'url': ['detect', '--url', 'https://example.org/private'],
+        'eval': ['eval-detect', str(dataset)],
+    }[mode]
+    path = 'url-aidetect' if mode == 'url' else 'aidetect'
+    responses.add(responses.POST, BASE + path, status=402, headers={'Retry-After': '3600'},
+                  json={'code': 'payment_required', 'msg': 'private ' + API_KEY,
+                        'billing_url': 'https://example.org/private'})
+    code, out, err = _run(args + ['--json'], env={'SAPLING_API_KEY': API_KEY})
+    assert code == EXIT_ERROR and not out and len(responses.calls) == 1
+    assert 'HTTP 402 (payment_required)' in err
+    assert 'free trial' in err and 'prepaid credits' in err and 'subscribe' in err
+    assert 'unexpired key' in err and err.rstrip().endswith(DETECTOR_BILLING)
+    assert API_KEY not in err and 'private' not in err and 'example.org' not in err
+
+
+@pytest.mark.parametrize('status,reason', [
+    (402, 'monthly_billing_limit'), (402, 'credits_depleted'), (402, 'private'),
+    (400, 'private'), (401, 'invalid_api_key'), (429, 'rate_limited'),
+])
+@responses.activate
+def test_detector_other_failures_do_not_imply_trial_access(status, reason):
+    responses.add(responses.POST, BASE + 'aidetect', status=status,
+                  json={'code': reason, 'msg': 'private ' + API_KEY})
+    code, out, err = _run(['detect', 'private'], env={'SAPLING_API_KEY': API_KEY})
+    assert code == EXIT_ERROR and not out and f'HTTP {status}' in err
+    assert 'private' not in err and API_KEY not in err
+    assert 'trial' not in err and 'subscribe' not in err
+    if reason != 'private':
+        assert reason in err
+    if reason == 'monthly_billing_limit':
+        assert 'monthly billing limit' in err
+    assert (DETECTOR_BILLING in err) == (status == 402)
+
+
+@responses.activate
+def test_detector_custom_server_errors_stay_local(tmp_path):
+    host = 'https://api.sapling.ai.example.org'
+    dataset = tmp_path / 'private.csv'
+    dataset.write_text('text\nprivate\n', encoding='utf-8')
+    for args in (['detect', 'private'], ['eval-detect', str(dataset)]):
+        args += ['--hostname', host]
+        responses.add(responses.POST, host + '/api/v1/aidetect', status=402,
+                      json={'code': 'payment_required', 'msg': 'private https://example.org'})
+        code, out, err = _run(args, env={'SAPLING_API_KEY': API_KEY})
+        assert code == EXIT_ERROR and not out and 'HTTP 402 (payment_required)' in err
+        assert 'administrator' in err and 'subscribe' not in err
+        assert 'https://' not in err and 'private' not in err
+        code, out, err = _run(args, env={'SAPLING_API_KEY': None})
+        assert code == EXIT_ERROR and not out and 'SAPLING_API_KEY' in err and 'https://' not in err
+
+
+@responses.activate
+def test_detector_omits_input_path_and_transport_details(tmp_path):
+    responses.add(responses.POST, BASE + 'aidetect', body=OSError('private ' + API_KEY))
+    for args in (['private'], ['--file', str(tmp_path / 'private.txt')]):
+        code, out, err = _run(['detect'] + args, env={'SAPLING_API_KEY': API_KEY})
+        assert code == EXIT_ERROR and not out and err
+        assert 'private' not in err and API_KEY not in err
 
 
 @responses.activate
