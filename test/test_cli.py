@@ -201,14 +201,33 @@ def test_eval_detect_strict_verifies_batches_and_last_single(tmp_path):
     assert summary['requested_version'] == 'v1' and summary['version_fallback'] is False
     assert 'metrics' not in summary and 'eligible_metrics' not in summary
     assert all(row['language_supported'] is False for row in summary['results'])
-    assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'POST']
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST'] * 2
     assert all(json.loads(call.request.body)['strict_version'] is True
-               for call in list(responses.calls)[1:])
+               for call in list(responses.calls)[1::2])
 
     responses.replace(responses.POST, BASE + 'aidetect', json={'results': [result, result]})
     responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.3, 'version': 'v2'})
     code, out, err = _run(args)
     assert code == EXIT_ERROR and not out and 'strict_version' in err
+
+
+@responses.activate
+def test_strict_eval_stops_before_second_batch_if_support_disappears(tmp_path):
+    dataset = tmp_path / 'private.csv'
+    dataset.write_text('text\n' + 'private\n' * 11, encoding='utf-8')
+    catalog = BASE + 'aidetect/models'
+    responses.add(responses.GET, catalog, json={'supports_strict_version': True})
+    responses.add(responses.GET, catalog, json={})
+    responses.add(responses.POST, BASE + 'aidetect',
+                  json={'results': [{'score': 0.1, 'version': 'v1'}] * 10})
+    code, out, err = _run(['eval-detect', str(dataset), '--model-version', 'v1',
+                           '--strict-version', '--json'], env={'SAPLING_API_KEY': API_KEY})
+    assert code == EXIT_ERROR and not out and 'support' in err
+    assert 'private' not in err and API_KEY not in err
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'GET']
+    assert len(json.loads(responses.calls[1].request.body)['texts']) == 10
+    for call in list(responses.calls)[::2]:
+        assert call.request.body is None and 'Authorization' not in call.request.headers
 
 
 @pytest.mark.parametrize('args,path', [

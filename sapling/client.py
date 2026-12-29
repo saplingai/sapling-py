@@ -1,6 +1,5 @@
 import json
 import logging
-import time
 import uuid
 from collections.abc import Iterable
 
@@ -74,7 +73,6 @@ class SaplingClient:
         self.url_endpoint = self.hostname + self.pathname
         self.default_session_id = str(uuid.uuid4())
         self.session = requests.Session()
-        self._strict_version_support = None
 
     def _report_rate_limit(self, resp, url):
         if self.on_rate_limit is None:
@@ -551,15 +549,12 @@ class SaplingClient:
         if not isinstance(version, str) or not version.strip() or version != version.strip():
             raise ValueError('strict_version requires an explicit detector version')
 
-        # Older deployments can silently ignore unknown options. Check support before
-        # sending content. Reuse only a positive capability check, never a model list
-        # or result, so a multi-batch evaluation avoids a catalog GET per batch.
-        cached = self._strict_version_support
-        if not cached or cached[0] != self.url_endpoint or time.monotonic() >= cached[1]:
-            catalog = self.aidetect_models()
-            if not isinstance(catalog, dict) or catalog.get('supports_strict_version') is not True:
-                raise ValueError('server does not advertise strict_version support')
-            self._strict_version_support = (self.url_endpoint, time.monotonic() + 60)
+        # A rollback between batches can leave a server that ignores strict_version.
+        # Check each time. A shared HTTP cache can still serve an older catalog,
+        # so also verify every returned version before passing results to the caller.
+        catalog = self.aidetect_models()
+        if not isinstance(catalog, dict) or catalog.get('supports_strict_version') is not True:
+            raise ValueError('server does not advertise strict_version support')
 
         response = self._request(url, data)
         if 'texts' in data:
@@ -599,8 +594,8 @@ class SaplingClient:
             :meth:`aidetect_models`).
         :type version: str
         :param strict_version: Set to True to require this exact ``version`` for
-            every result. Checks server support before submitting content and
-            reuses a positive capability check for up to 60 seconds. The server
+            every result. Checks server support with an unbilled catalog GET
+            before each scoring request, including each batch. The server
             validates the pin on each call. Omit to keep normal model routing.
         :type strict_version: bool
         :raises ValueError: Missing pin, missing server support or unverified result.
