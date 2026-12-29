@@ -880,6 +880,32 @@ def test_url_aidetect(client):
 
 
 @responses.activate
+def test_aidetect_bulk_honors_custom_endpoint_without_exposing_key_or_job_in_callbacks():
+    samples = []
+    client = SaplingClient(API_KEY, hostname='https://example.org/', pathname='/custom',
+                           on_rate_limit=samples.append)
+    root = 'https://example.org/custom/aidetect/bulk'
+    items = [{'id': 'record', 'text': 'A synthetic document.'}]
+    job = {'bulk_id': 'aede9a4f-aa61-45f5-b27f-82f538d6fde7', 'status': 'queued',
+           'total_items': 1, 'total_chars': 21, 'pending': 1, 'succeeded': 0, 'failed': 0}
+    responses.add(responses.POST, root, json=job, status=202, headers=LIMIT_HEADERS)
+    assert client.aidetect_bulk(items, lang='en', sent_scores=False) == job
+    assert _last_request_body() == {'items': items, 'lang': 'en', 'sent_scores': False}
+    status = root + '/' + job['bulk_id']
+    page = dict(job, offset=0, limit=100, items=[{'index': 0, 'id': 'record', 'status': 'queued'}])
+    responses.add(responses.GET, status, json=job, headers=LIMIT_HEADERS)
+    responses.add(responses.GET, status + '/results?offset=0&limit=100', json=page,
+                  headers=LIMIT_HEADERS)
+    assert client.aidetect_bulk_status(job['bulk_id']) == job
+    assert client.aidetect_bulk_results(job['bulk_id']) == page
+    assert [c.request.method for c in responses.calls] == ['POST', 'GET', 'GET']
+    for call in responses.calls:
+        assert call.request.headers['Authorization'] == 'Bearer ' + API_KEY
+        assert API_KEY not in call.request.url and API_KEY not in str(call.request.body)
+    assert [s['endpoint'] for s in samples] == ['aidetect/bulk'] * 2 + ['aidetect/bulk/results']
+
+
+@responses.activate
 def test_aidetect_models_get(client):
     catalog = {'default': '20261202', 'routes': {'en': '20261202'}, 'models': []}
     responses.add(responses.GET, BASE + 'aidetect/models', json=catalog, status=200)
