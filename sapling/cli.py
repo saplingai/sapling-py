@@ -67,6 +67,7 @@ def _cmd_detect(args, out, stdin):
             args.url,
             sent_scores=not args.no_sentences,
             version=args.model_version,
+            strict_version=args.strict_version,
             lang=args.lang,
             zero_retention=True if args.zero_retention else None,
         )
@@ -79,6 +80,8 @@ def _cmd_detect(args, out, stdin):
             kwargs['lang'] = args.lang
         if args.model_version:
             kwargs['version'] = args.model_version
+        if args.strict_version:
+            kwargs['strict_version'] = True
         if args.zero_retention:
             kwargs['zero_retention'] = True
         result = client.aidetect(text, **kwargs)
@@ -98,6 +101,8 @@ def _cmd_detect(args, out, stdin):
         if result.get('low_confidence'):
             reasons = ', '.join(result.get('low_confidence_reasons') or [])
             out.write(f'warning: low confidence ({reasons or "short/structured input"})\n')
+        if args.strict_version and result.get('language_supported') is False:
+            out.write('warning: pinned detector does not support the detected language\n')
 
     if args.fail_above is not None:
         score = result.get('score')
@@ -201,6 +206,8 @@ def _cmd_eval_detect(args, out, stdin):
             kwargs['lang'] = args.lang
         if args.model_version:
             kwargs['version'] = args.model_version
+        if args.strict_version:
+            kwargs['strict_version'] = True
         if args.zero_retention:
             kwargs['zero_retention'] = True
 
@@ -216,6 +223,8 @@ def _cmd_eval_detect(args, out, stdin):
 
         for item, res in zip(chunk, results):
             score = res.get('score') if isinstance(res, dict) else None
+            if args.strict_version and (type(score) not in (int, float) or not 0 <= score <= 1):
+                raise ValueError('missing or invalid detector score in strict evaluation')
             latencies_ms.append(per_item_ms)
             scored.append({
                 'index': item['index'],
@@ -225,6 +234,8 @@ def _cmd_eval_detect(args, out, stdin):
                 'predicted_ai': (isinstance(score, (int, float)) and score >= args.threshold),
                 'verdict': res.get('verdict') if isinstance(res, dict) else None,
             })
+            if args.strict_version and 'language_supported' in res:
+                scored[-1]['language_supported'] = res['language_supported']
 
     summary = {
         'dataset': args.dataset,
@@ -233,6 +244,9 @@ def _cmd_eval_detect(args, out, stdin):
         'avg_latency_ms': round(sum(latencies_ms) / max(1, len(latencies_ms)), 1),
         'total_chars': sum(r['chars'] for r in scored),
     }
+    if args.strict_version:
+        # The client has checked every result against this exact version.
+        summary.update(strict_version=True, version=args.model_version)
 
     labeled = [r for r in scored if r['label'] is not None and isinstance(r['score'], (int, float))]
     if labeled:
@@ -261,6 +275,11 @@ def _cmd_eval_detect(args, out, stdin):
             f"Evaluated {summary['count']} rows ({summary['total_chars']} chars, "
             f"avg {summary['avg_latency_ms']} ms/item, threshold={args.threshold})\n"
         )
+        if args.strict_version:
+            out.write(f'verified detector version={args.model_version}\n')
+            unsupported = sum(row.get('language_supported') is False for row in scored)
+            if unsupported:
+                out.write(f'warning: rows with unsupported language={unsupported}\n')
         metrics = summary.get('metrics')
         if metrics:
             out.write(
@@ -528,7 +547,6 @@ def build_parser():
     p_detect.add_argument('-f', '--file', help='Path to a UTF-8 text file to check.')
     p_detect.add_argument('--url', help='Public URL to fetch and score via /url-aidetect.')
     p_detect.add_argument('--lang', help='ISO 639-1 language code (or "auto").')
-    p_detect.add_argument('--model-version', help='Pin a specific AI detector model version.')
     p_detect.add_argument('--no-sentences', action='store_true', help='Omit per-sentence scores.')
     p_detect.add_argument('--zero-retention', action='store_true', help='Disable caching/retention.')
     p_detect.add_argument(
@@ -549,8 +567,13 @@ def build_parser():
     p_eval.add_argument('--batch-size', type=int, default=10, help='Batch size per request (1-10).')
     p_eval.add_argument('--limit', type=int, help='Evaluate at most N rows.')
     p_eval.add_argument('--lang', help='ISO 639-1 language code.')
-    p_eval.add_argument('--model-version', help='Pin a specific AI detector model version.')
     p_eval.add_argument('--zero-retention', action='store_true', help='Disable caching/retention.')
+    for detector in (p_detect, p_eval):
+        detector.add_argument('--model-version', help='Pin a specific AI detector model version.')
+        detector.add_argument(
+            '--strict-version', action='store_true', default=None,
+            help='Require --model-version and reject unavailable or unverified versions.',
+        )
 
     for name, help_text in (
         ('edits', 'Check grammar, spelling, and style.'),
