@@ -113,7 +113,13 @@ class SaplingClient:
         except ValueError:
             return None
 
-    def _authorize_upload(self, request):
+    def _require_bearer_key(self):
+        # Reject invalid header values here so a transport error cannot echo the key.
+        if (not isinstance(self.api_key, str) or not self.api_key or not self.api_key.isascii()
+                or not self.api_key.isprintable() or ' ' in self.api_key):
+            raise ValueError('a valid API key is required')
+
+    def _bearer_auth(self, request):
         # Explicit auth keeps requests from substituting credentials from .netrc.
         request.headers['Authorization'] = f'Bearer {self.api_key}'
         return request
@@ -135,7 +141,7 @@ class SaplingClient:
         else:
             # A redirect can replay both the private key and the document.
             options = {
-                'auth': self._authorize_upload,
+                'auth': self._bearer_auth,
                 'data': {'jsonParams': json.dumps(data)},
                 'files': {'file': upload},
                 'allow_redirects': False,
@@ -144,7 +150,7 @@ class SaplingClient:
         self._report_rate_limit(resp, url)
         return self._parse_response(resp)
 
-    def _get(self, url, *, headers=None):
+    def _get(self, url, *, auth=None):
         '''
         Issues a GET request to the Sapling API and returns the parsed JSON body.
 
@@ -155,7 +161,7 @@ class SaplingClient:
         '''
         resp = self.session.get(
             url,
-            headers=headers,
+            auth=auth,
             timeout=self.timeout,
         )
         self._report_rate_limit(resp, url)
@@ -1764,10 +1770,8 @@ class SaplingClient:
         :rtype: dict
         :return: A ``rulesets`` list with names, rules and timestamps.
         '''
-        return self._get(
-            self.url_endpoint + 'styleguide/rulesets',
-            headers={'Authorization': f'Bearer {self.api_key}'},
-        )
+        self._require_bearer_key()
+        return self._get(self.url_endpoint + 'styleguide/rulesets', auth=self._bearer_auth)
 
     def save_styleguide_ruleset(self, name, rules):
         '''
@@ -1948,10 +1952,7 @@ class SaplingClient:
                 '.pdf', '.docx', '.pptx', '.odt', '.txt', '.md', '.html', '.htm'):
             raise ValueError('filename must have a supported document extension')
 
-        # Reject invalid header values here so a transport error cannot echo the key.
-        if (not isinstance(self.api_key, str) or not self.api_key or not self.api_key.isascii()
-                or not self.api_key.isprintable() or ' ' in self.api_key):
-            raise ValueError('file detection requires a valid API key')
+        self._require_bearer_key()
         data = {}
         for key, value in (('zero_retention', zero_retention), ('create_report', create_report),
                            ('return_usage', return_usage)):

@@ -659,6 +659,23 @@ def test_manage_styleguide_rulesets():
 
 
 @responses.activate
+def test_ruleset_listing_uses_key_without_authorizing_public_catalog(client, monkeypatch):
+    monkeypatch.setattr('requests.sessions.get_netrc_auth', lambda url: ('user', 'example'))
+    responses.add(responses.GET, BASE + 'styleguide/rulesets', json={'rulesets': []})
+    client.styleguide_rulesets()
+    req = responses.calls[-1].request
+    assert req.headers['Authorization'] == 'Bearer ' + API_KEY
+    assert API_KEY not in req.url and not req.body
+    monkeypatch.setattr('requests.sessions.get_netrc_auth', lambda url: None)
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'models': []})
+    client.aidetect_models()
+    assert 'Authorization' not in responses.calls[-1].request.headers
+    with pytest.raises(ValueError, match='API key') as exc:
+        SaplingClient(API_KEY + '\n').styleguide_rulesets()
+    assert API_KEY not in str(exc.value) and len(responses.calls) == 2
+
+
+@responses.activate
 def test_styleguide_ruleset_errors(client):
     url = BASE + 'styleguide/rulesets'
     responses.add(responses.GET, url, status=403)
