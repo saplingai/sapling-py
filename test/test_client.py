@@ -518,6 +518,21 @@ def test_aidetect_optional_params_omitted_by_default(client):
     assert _last_request_body() == {'key': API_KEY, 'text': 'Some prose.'}
 
 
+@pytest.mark.parametrize('batch,enabled', [(False, True), (True, True), (False, False)])
+@responses.activate
+def test_aidetect_return_usage(client, batch, enabled):
+    text = ['One.', 'Two.'] if batch else 'One.'
+    result = {'score': 0.5}
+    payload = {'results': [result, result]} if batch else result
+    if enabled:
+        payload['usage'] = {'characters': 8 if batch else 4}
+    responses.add(responses.POST, BASE + 'aidetect', json=payload)
+    assert client.aidetect(text, return_usage=enabled) == payload
+    assert _last_request_body() == {
+        'key': API_KEY, 'texts' if batch else 'text': text, 'return_usage': enabled,
+    }
+
+
 @responses.activate
 def test_aidetect_lang_version_zero_retention_sent_when_provided(client):
     responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.5}, status=200)

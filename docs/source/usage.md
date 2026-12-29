@@ -250,6 +250,25 @@ A pin overrides automatic language routing. Check `language_supported` on each
 result. A value of `false` means the pin is unsuitable for the detected language.
 Omit strict mode to keep normal routing and fallback behavior.
 
+### Compare input length with submitted usage
+
+Add `--return-usage` to a paid evaluation to compare the local `total_chars`
+with the characters the API submitted for metering.
+
+```sh
+sapling eval-detect dataset.jsonl --return-usage --json
+```
+
+The report sums each scoring response's `usage.characters` once, including
+batches. If any count is missing or invalid, the total is `null` in JSON and
+`unknown` in text output. A reported zero stays zero. Dry runs omit `usage`
+and make no requests. In Python, `client.aidetect(text, return_usage=True)`
+returns the same top-level field for one text or a batch.
+
+The API counts distinct texts within a batch and adjusts for Chinese, Japanese
+and Korean. The count precedes repeat-request deduplication. For billed totals,
+check your receipt or [API reporting](https://sapling.ai/docs/api/api-reporting/#per-request-usage).
+
 ### Read the evaluation report
 
 In live JSON, `metrics` uses all labeled scores at or above the threshold as

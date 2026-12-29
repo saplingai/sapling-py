@@ -296,6 +296,8 @@ def test_eval_detect_jsonl_and_csv(tmp_path):
     assert err == ''
     report = json.loads(out)
     assert report['count'] == 3
+    assert 'usage' not in report
+    assert 'return_usage' not in json.loads(responses.calls[0].request.body)
     assert report['metrics']['tp'] == 1
     assert report['metrics']['fp'] == 1
     assert report['metrics']['tn'] == 1
@@ -319,6 +321,59 @@ def test_eval_detect_jsonl_and_csv(tmp_path):
     ])
     assert code == EXIT_OK
     assert 'accuracy=1.0' in out
+
+
+@responses.activate
+def test_eval_return_usage_counts_each_scoring_response_once(tmp_path):
+    dataset = tmp_path / 'drafts.csv'
+    dataset.write_text('text\n same \nsame\n你好\n', encoding='utf-8')
+    args = ['eval-detect', str(dataset), '--batch-size', '2', '--return-usage', '--json',
+            '--strict-version', '--model-version', 'v1']
+    code, out, err = _run(args + ['--dry-run'], env={'SAPLING_API_KEY': None})
+    assert code == EXIT_OK and not err and not responses.calls
+    plan = json.loads(out)
+    assert plan['total_chars'] == 10 and plan['batches'] == 2 and 'usage' not in plan
+
+    row = {'score': 0.2, 'version': 'v1', 'usage': {'characters': 100}}
+    responses.add(responses.GET, BASE + 'aidetect/models',
+                  json={'supports_strict_version': True, 'usage': {'characters': 100}})
+    responses.add(responses.POST, BASE + 'aidetect',
+                  json={'results': [row, row], 'usage': {'characters': 4, 'detail': 'private'}})
+    responses.add(responses.POST, BASE + 'aidetect', json=dict(row, usage={'characters': 5}))
+    code, out, err = _run(args, env={'SAPLING_API_KEY': API_KEY})
+    assert code == EXIT_OK and not err and 'private' not in out
+    report = json.loads(out)
+    assert report['total_chars'] == 10 and report['usage'] == {'characters': 9}
+    assert all('usage' not in result for result in report['results'])
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST'] * 2
+    assert all(json.loads(c.request.body)['return_usage'] is True
+               for c in list(responses.calls)[1::2])
+
+
+@pytest.mark.parametrize('extra,expected', [
+    ({'usage': {'characters': 0}}, 0), ({}, None), ({'usage': None}, None),
+    ({'usage': []}, None), ({'usage': {}}, None), ({'usage': {'characters': -1}}, None),
+    ({'usage': {'characters': False}}, None), ({'usage': {'characters': 1.5}}, None),
+    ({'usage': {'characters': 'private'}}, None),
+])
+@responses.activate
+def test_eval_return_usage_zero_and_incomplete_totals(tmp_path, extra, expected):
+    dataset = tmp_path / 'drafts.csv'
+    dataset.write_text('text\nOne\nTwo\nThree\n', encoding='utf-8')
+    args = ['eval-detect', str(dataset), '--batch-size', '1', '--return-usage']
+    valid = {'score': 0.2, 'usage': {'characters': 0 if expected == 0 else 5}}
+    for flags in (['--json'], []):
+        responses.reset()
+        for result in (valid, dict(score=0.2, **extra), valid):
+            responses.add(responses.POST, BASE + 'aidetect', json=result)
+        code, out, err = _run(args + flags, env={'SAPLING_API_KEY': API_KEY})
+        assert code == EXIT_OK and not err and len(responses.calls) == 3
+        assert 'private' not in out
+        if flags:
+            assert json.loads(out)['usage'] == {'characters': expected}
+        else:
+            value = 'unknown' if expected is None else '0'
+            assert f'usage.characters={value}' in out
 
 
 @responses.activate

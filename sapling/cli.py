@@ -365,8 +365,11 @@ def _cmd_eval_detect(args, out, stdin):
         kwargs['zero_retention'] = True
     if args.min_words is not None:
         kwargs['min_words'] = args.min_words
+    if args.return_usage:
+        kwargs['return_usage'] = True
 
     scored = []
+    usage_chars = 0
     elapsed = 0.0
     fallback = False
     for chunk in batches:
@@ -379,6 +382,14 @@ def _cmd_eval_detect(args, out, stdin):
         results = [response] if len(texts) == 1 else response.get('results')
         if not isinstance(results, list) or len(results) != len(chunk):
             raise ValueError('incomplete detector batch')
+        # A batch has one count. Never report a partial sum as the total.
+        if args.return_usage and usage_chars is not None:
+            usage = response.get('usage')
+            chars = usage.get('characters') if isinstance(usage, dict) else None
+            if type(chars) is int and chars >= 0:
+                usage_chars += chars
+            else:
+                usage_chars = None
         for item, result in zip(chunk, results):
             row = _eval_result(item, result, args)
             if args.model_version and row['version'] and row['version'] != args.model_version:
@@ -387,6 +398,8 @@ def _cmd_eval_detect(args, out, stdin):
 
     summary = dict(plan, dataset=args.dataset, threshold=args.threshold,
                    avg_latency_ms=round(elapsed * 1000 / len(scored), 1))
+    if args.return_usage:
+        summary['usage'] = {'characters': usage_chars}
     if args.model_version:
         summary['requested_version'] = args.model_version
         verified = all(r['version'] == args.model_version for r in scored)
@@ -416,6 +429,9 @@ def _cmd_eval_detect(args, out, stdin):
             f"Evaluated {summary['count']} rows ({summary['total_chars']} chars, "
             f"avg {summary['avg_latency_ms']} ms/item, threshold={args.threshold})\n"
         )
+        if args.return_usage:
+            value = usage_chars if usage_chars is not None else 'unknown'
+            out.write(f'usage.characters={value} (before repeat-request deduplication)\n')
         if args.strict_version:
             out.write(f'verified detector version={args.model_version}\n')
         if fallback:
@@ -709,10 +725,14 @@ def build_parser():
         parents=[common],
         help='Validate a dataset offline or run a paid JSONL or CSV detector evaluation.',
         description='Scoring uses paid API access. Use --dry-run to check the dataset offline.',
+        epilog='https://sapling.ai/docs/api/api-reporting/#per-request-usage',
     )
     p_eval.add_argument('dataset', help='Path to a .jsonl or .csv file.')
     p_eval.add_argument('--dry-run', action='store_true',
                         help='Validate locally and count scoring batches. No key or API calls.')
+    p_eval.add_argument('--return-usage', action='store_true',
+                        help='Show characters submitted for metering before repeat-request '
+                             'deduplication. Live evaluations only.')
     p_eval.add_argument('--min-words', type=int,
                         help='Abstain on short or list-like text (1-1000). Still billed.')
     p_eval.add_argument('--text-col', default='text', help='Column/key containing document text.')
