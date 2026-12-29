@@ -2,6 +2,7 @@
 
 import io
 import json
+from threading import Event
 
 import pytest
 import requests
@@ -138,8 +139,13 @@ def test_no_redirect_or_automatic_rebill_and_error_text_is_private(client, statu
     assert 'private' not in str(exc.value) and len(responses.calls) == 1
 
 
+@pytest.mark.parametrize('configured,expected', [
+    (120, [7, 2]), (None, [7, 2]), ((3, 120), [(3, 7), (2, 2)]),
+    ((None, 4), [(7, 4), (2, 2)]), ((1.5, None), [(1.5, 7), (1.5, 2)]),
+])
 @responses.activate
-def test_bounded_poll_uses_remaining_budget_and_resumes_without_submit(client, monkeypatch):
+def test_poll_caps_each_timeout_and_resumes_without_submit(configured, expected, monkeypatch):
+    client = SaplingClient(KEY, timeout=configured)
     now = [0]
     monkeypatch.setattr('sapling.client.time.monotonic', lambda: now[0])
     monkeypatch.setattr('sapling.client.time.sleep', lambda n: now.__setitem__(0, now[0] + n))
@@ -148,9 +154,67 @@ def test_bounded_poll_uses_remaining_budget_and_resumes_without_submit(client, m
     responses.add(responses.GET, STATUS, json=PARTIAL)
     with pytest.raises(TimeoutError):
         client.wait_for_aidetect_bulk(JOB, timeout=7, poll_interval=5)
-    assert now[0] == 7 and [c.request.req_kwargs['timeout'] for c in responses.calls] == [7, 2]
+    assert now[0] == 7 and [c.request.req_kwargs['timeout'] for c in responses.calls] == expected
     assert client.wait_for_aidetect_bulk(JOB) == PARTIAL
     assert all(c.request.method == 'GET' for c in responses.calls)
+
+
+def test_poll_deadline_limits_blocked_transport_without_late_callbacks(monkeypatch):
+    release, closed = Event(), Event()
+    seen, events = [], []
+    client = SaplingClient(KEY, on_rate_limit=events.append)
+    response = requests.Response()
+    response.status_code = 200
+    response.headers.update({'X-RateLimit-Limit': '1', 'X-RateLimit-Remaining': '0',
+                             'X-RateLimit-Reset': '4'})
+    response.close = closed.set
+
+    def blocked(method, url, **options):
+        seen.append((method, url))
+        release.wait(2)
+        return response
+
+    monkeypatch.setattr(client.session, 'request', blocked)
+    try:
+        with pytest.raises(TimeoutError, match='same bulk_id'):
+            client.wait_for_aidetect_bulk(JOB, timeout=0.1)
+        assert not closed.is_set()
+    finally:
+        release.set()
+    assert closed.wait(1)
+    assert seen == [('GET', STATUS)] and not events
+
+
+@responses.activate
+def test_poll_closes_trickling_status_and_rejects_late_terminal_result(client, monkeypatch):
+    now = [0]
+    chunks = []
+
+    def trickle(self, *args, **kwargs):
+        for piece in [b' ', json.dumps(PARTIAL).encode(), b' ']:
+            now[0] += 1
+            chunks.append(piece)
+            yield piece
+
+    monkeypatch.setattr('sapling.client.time.monotonic', lambda: now[0])
+    monkeypatch.setattr(requests.Response, 'iter_content', trickle)
+    responses.add(responses.GET, STATUS, json=PARTIAL)
+    with pytest.raises(TimeoutError, match='same bulk_id'):
+        client.wait_for_aidetect_bulk(JOB, timeout=2)
+    assert len(chunks) == 2 and len(responses.calls) == 1
+
+
+@responses.activate
+def test_poll_preserves_shorter_network_and_api_errors(client):
+    responses.add(responses.GET, STATUS, body=requests.ReadTimeout('interrupted'))
+    with pytest.raises(requests.ReadTimeout):
+        client.wait_for_aidetect_bulk(JOB, timeout=5)
+    responses.add(responses.GET, STATUS, status=429,
+                  json={'code': 'rate_limited', 'msg': 'private'})
+    with pytest.raises(SaplingError) as exc:
+        client.wait_for_aidetect_bulk(JOB, timeout=5)
+    assert exc.value.code == 'rate_limited' and 'private' not in str(exc.value)
+    assert len(responses.calls) == 2
 
 
 @responses.activate
@@ -163,6 +227,9 @@ def test_invalid_read_args_fail_locally(client):
             client.wait_for_aidetect_bulk(JOB, timeout=value)
         with pytest.raises(ValueError):
             client.wait_for_aidetect_bulk(JOB, poll_interval=value)
+    for request_timeout in ((1,), (2, 3, 4), (0, None), (None, False)):
+        with pytest.raises(ValueError):
+            SaplingClient(KEY, timeout=request_timeout).wait_for_aidetect_bulk(JOB)
     for options in ({'offset': -1}, {'offset': False}, {'limit': True},
                     {'limit': 1001}, {'expected_version': ' '}):
         with pytest.raises(ValueError):
@@ -248,11 +315,30 @@ def test_cli_offline_is_default_even_with_keys_and_live_needs_both(run, document
     assert 'SAPLING_IDEMPOTENCY_KEY' in error
     monkeypatch.delenv('SAPLING_API_KEY')
     _, error = run('submit', documents, '--live', '--idempotency-key', RETRY, expected=EXIT_ERROR)
-    assert 'SAPLING_API_KEY' in error
+    assert 'SAPLING_API_KEY' in error and 'https://sapling.ai/api_settings' in error
+    _, custom = run('status', JOB, '--hostname', 'https://example.org', expected=EXIT_ERROR)
+    assert 'SAPLING_API_KEY' in custom and 'sapling.ai' not in custom
     out, _ = run('submit', documents, '--dry-run', '--model-version', 'v1', '--strict-version',
                  '--json')
     assert json.loads(out) == dict(dry_run=True, total_items=3, total_chars=24, items_with_id=1)
     assert not responses.calls
+
+
+@responses.activate
+def test_cli_bulk_input_errors_include_safe_diagnostics(run, tmp_path, monkeypatch):
+    path = tmp_path / 'private.jsonl'
+    _, error = run('submit', str(path), expected=EXIT_ERROR)
+    assert 'not found' in error
+    path.write_bytes(b'\xff')
+    _, error = run('submit', str(path), expected=EXIT_ERROR)
+    assert 'UTF-8' in error
+
+    def deny(*args, **kwargs):
+        raise PermissionError(f'cannot read private document at {path}')
+
+    monkeypatch.setattr('sapling.cli.open', deny, raising=False)
+    _, error = run('submit', str(path), expected=EXIT_ERROR)
+    assert 'permission' in error and not responses.calls
 
 
 @pytest.mark.parametrize('raw', [
@@ -304,6 +390,14 @@ def test_cli_interrupted_page_preserves_completed_rows_without_requeuing(run):
     assert [json.loads(r)['index'] for r in out.splitlines()] == [0, 1]
     assert 'Resume' in err and 'bulk_id' in err
     assert [c.request.method for c in responses.calls] == ['GET', 'GET']
+
+
+@responses.activate
+def test_cli_poll_timeout_is_resumable_and_private(run):
+    responses.add(responses.GET, STATUS, body=TimeoutError('private ' + KEY))
+    out, error = run('status', JOB, '--wait', '3', expected=EXIT_ERROR)
+    assert not out and 'timed out' in error and 'same bulk_id' in error
+    assert [c.request.method for c in responses.calls] == ['GET']
 
 
 @pytest.mark.parametrize('status,code,expected', [
