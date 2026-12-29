@@ -196,9 +196,7 @@ def test_accept_complete_sends_string_session_id(client):
 
 
 @responses.activate
-def test_strict_detector_reuses_only_supported_catalog(client, monkeypatch):
-    now = [10]
-    monkeypatch.setattr('sapling.client.time.monotonic', lambda: now[0])
+def test_strict_detector_checks_support_before_every_request(client):
     models = BASE + 'aidetect/models'
     responses.add(responses.GET, models, json={'supports_strict_version': True})
     result = {'score': 0.17, 'version': 'model-a', 'language_supported': False}
@@ -215,12 +213,11 @@ def test_strict_detector_reuses_only_supported_catalog(client, monkeypatch):
     assert _last_request_body() == {
         'key': API_KEY, 'url': url, 'version': 'model-a', 'strict_version': True,
     }
-    assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'POST']
-    now[0] += 60
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST'] * 2
     responses.replace(responses.GET, models, json={'supports_strict_version': False})
     with pytest.raises(ValueError, match='support'):
         client.aidetect('A', version='model-a', strict_version=True)
-    assert len(responses.calls) == 4
+    assert [call.request.method for call in responses.calls] == ['GET', 'POST'] * 2 + ['GET']
 
 
 @pytest.mark.parametrize('catalog', [{}, {'supports_strict_version': 'true'}])

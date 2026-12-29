@@ -189,12 +189,16 @@ The same option works with `sapling detect`. In Python, use
 `client.aidetect(text, version=model_version, strict_version=True)` for one text
 or a batch, or `client.url_aidetect(url, version=model_version, strict_version=True)`.
 
-Strict mode checks server support before sending input and reuses a positive
-check for up to 60 seconds. A server that supports strict pins rejects an unavailable
-version with `SaplingError.code == 'aidetect_version_unavailable'`. The client
-raises `ValueError` for missing support or an unverified result. It verifies every
-returned version, including in batches. A mismatch after scoring may still incur
-a charge. The CLI exits 1 without a partial evaluation on these errors.
+Strict mode makes one unbilled catalog GET before each scoring request,
+including each batch. The dry run counts scoring batches only and makes no
+requests. If the catalog omits strict support, the client raises `ValueError`
+before submitting that batch. A server that supports strict pins rejects an
+unavailable version with `SaplingError.code == 'aidetect_version_unavailable'`.
+
+Wait for a rollout to finish before relying on strict pins. Shared HTTP caches
+can serve the hosted catalog for up to five minutes. The client also checks
+every returned version and raises `ValueError` on a mismatch. Scoring may
+already have incurred a charge. The CLI exits 1 without a partial evaluation.
 A pin overrides automatic language routing. Check `language_supported` on each
 result. A value of `false` means the pin is unsuitable for the detected language.
 Omit strict mode to keep normal routing and fallback behavior.
