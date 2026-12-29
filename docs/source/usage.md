@@ -23,7 +23,7 @@ Quickstart
 -----------
 
 - Register for an account at [Sapling.ai](https://sapling.ai).
-- After registering and signing in, generate a development API key in your [dashboard](https://sapling.ai/user_settings).
+- After registering and signing in, generate a development API key in your [dashboard](https://sapling.ai/api_settings).
 - Install the Python client by following the installation steps above.
 
 ```python
@@ -31,7 +31,7 @@ from sapling import SaplingClient
 
 API_KEY = '<YOUR_API_KEY>'
 client = SaplingClient(api_key=API_KEY)
-edits = client.edits('Lets get started!', session_id='test_session')
+edits = client.edits('Lets get started!', session_id='test_session')['edits']
 ```
 
 
@@ -42,16 +42,47 @@ edits = client.edits('Lets get started!', session_id='test_session')
   "id": "aa5ee291-a073-5146-8ebc-c9c899d01278",
   "sentence": "Lets get started!",
   "sentence_start": 0,
-  "start": 0
+  "start": 0,
   "end": 4,
   "replacement": "Let's",
   "error_type": "R:OTHER",
-  "general_error_type": "Other",
+  "general_error_type": "Other"
 }]
 ```
 
 - More information on [request options and response structure](https://sapling.ai/docs/api/edits-overview).
 - Get a production key by following [this documentation](https://sapling.ai/docs/api/api-access).
+
+### Review team terminology
+
+Use `include_banned_phrases=True` to include banned phrases in the same
+[edits request](https://sapling.ai/docs/api/edits-overview/). The returned
+`style_rule` identifies the rule type and its team or personal source.
+
+```python
+result = client.edits('Guaranteed delivery tomorrow.', include_banned_phrases=True)
+for edit in result['edits']:
+    if edit['replacement'] is None:
+        print('Flag for review', edit['style_rule']['source'])
+```
+
+Leave banned phrases unchanged. Only an empty string means deletion.
+
+For editorial guidelines, manage [saved rulesets](https://sapling.ai/docs/api/styleguide/#saved-rulesets)
+with a private key. Saving replaces all rules under the same case-insensitive name.
+Team keys share the ruleset across the team.
+
+```python
+name = 'Editorial example'
+saved = client.styleguide_rulesets()['rulesets']
+if not any(item['name'].casefold() == name.casefold() for item in saved):
+    client.save_styleguide_ruleset(name, ['Use active voice', 'Avoid jargon'])
+check = client.styleguide('The order was shipped.', ruleset=name)
+print(check['compliant'])
+```
+
+`client.delete_styleguide_ruleset(name)` removes a ruleset. Listing, saving and
+deleting are unbilled. Checking a draft with `styleguide` is billed separately.
 
 ### Text analysis and usage
 
@@ -104,7 +135,7 @@ Command-line interface
 Installing `sapling-py` installs the `sapling` command (also available via `python -m sapling`):
 
 ```sh
-export SAPLING_API_KEY=<YOUR_API_KEY>
+export SAPLING_API_KEY='<YOUR_API_KEY>'
 
 sapling edits "Lets get started!" --auto-apply
 sapling detect --file essay.txt --fail-above 0.8
@@ -117,6 +148,29 @@ sapling models
 CI guard flags (`--fail-above`, `--fail-on-pii`, `--fail-on-edits`, `--fail-on-plagiarism`)
 exit with status `2` when triggered.
 
+
+### Review writing in CI
+
+```sh
+sapling review --file draft.txt --fail-on-style
+sapling review --file draft.txt --ruleset "Editorial example" --fail-on-style --rubric --min-score 4
+```
+
+The first command makes one edits request, including banned phrases. The second
+adds two [separately billed checks](https://sapling.ai/docs/api/pricing/).
+`--ruleset` checks a saved style guide (up to 10,000 characters) and `--rubric`
+scores clarity, coherence, correctness and concision (up to 20,000 characters).
+Each check receives the original text. The command leaves the file unchanged.
+
+- `--fail-on-style` flags personal and team style edits, bans and saved ruleset violations.
+- `--fail-on-edits` flags any edit, including grammar and spelling.
+- `--min-score` requires `--rubric` and flags an overall rubric score below the threshold (1–5).
+
+The default output shows counts and requested scores. Use `--json` for full responses
+under `grammar`, optional `styleguide` and `quality`, and a `failed_checks` list.
+The JSON may contain source text and suggested rewrites. Keep it out of shared logs.
+A completed review exits 0 on success or 2 when a check fails. Incomplete checks
+and API errors exit 1. Earlier successful calls can still be billed when a later check fails.
 
 (plagiarism)=
 Web plagiarism detection

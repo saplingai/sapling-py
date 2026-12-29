@@ -102,10 +102,21 @@ def test_optional_params_only_sent_when_provided(client):
         'include_error_categories',
         'operations',
         'ignore_edit_types',
+        'include_banned_phrases',
     ):
         assert absent not in body
     # auto_apply defaults to False and is always included
     assert body['auto_apply'] is False
+
+
+@pytest.mark.parametrize('flag', [True, False])
+@responses.activate
+def test_edits_banned_phrases(client, flag):
+    edit = {'replacement': None, 'style_rule': {'type': 'banned', 'source': 'team'}}
+    response = {'edits': [edit] if flag else [], 'applied_text': 'Guaranteed.'}
+    responses.add(responses.POST, BASE + 'edits', json=response)
+    assert client.edits('Guaranteed.', include_banned_phrases=flag, auto_apply=True) == response
+    assert _last_request_body()['include_banned_phrases'] is flag
 
 
 @responses.activate
@@ -517,6 +528,47 @@ def test_styleguide_rules_ruleset_and_batch(client):
         client.styleguide('Hello', rules=['r1'], ruleset='rs')
     with pytest.raises(TypeError):
         client.styleguide('Hello', rules='not-a-list')
+
+
+@responses.activate
+def test_manage_styleguide_rulesets():
+    samples = []
+    client = SaplingClient(API_KEY, hostname='https://example.org/', pathname='/custom',
+                           on_rate_limit=samples.append)
+    url = 'https://example.org/custom/styleguide/rulesets'
+    rules = ['Active voice', {'name': 'Terms', 'description': 'Use plain words.'}]
+    saved = {'name': 'House style', 'rules': rules}
+    response = {'ruleset': saved, 'created': False}
+    responses.add(responses.POST, url, json=response)
+    assert client.save_styleguide_ruleset('House style', iter(rules)) == response
+    assert _last_request_body() == {'key': API_KEY, **saved}
+    with pytest.raises(TypeError):
+        client.save_styleguide_ruleset('House style', 'one string')
+
+    responses.add(responses.GET, url, json={'rulesets': [saved]}, headers=LIMIT_HEADERS)
+    assert client.styleguide_rulesets() == {'rulesets': [saved]}
+    req = responses.calls[-1].request
+    assert req.url == url and req.body is None
+    assert req.headers['Authorization'] == f'Bearer {API_KEY}'
+
+    responses.add(responses.DELETE, url, json={'deleted': 'House style'}, headers=LIMIT_HEADERS)
+    assert client.delete_styleguide_ruleset('House style') == {'deleted': 'House style'}
+    assert _last_request_body() == {'key': API_KEY, 'name': 'House style'}
+    assert [s['endpoint'] for s in samples] == ['styleguide/rulesets'] * 2
+    assert all(call.request.url == url for call in responses.calls)
+
+
+@responses.activate
+def test_styleguide_ruleset_errors(client):
+    url = BASE + 'styleguide/rulesets'
+    responses.add(responses.GET, url, status=403)
+    with pytest.raises(SaplingError) as err:
+        client.styleguide_rulesets()
+    assert err.value.status_code == 403
+    responses.add(responses.DELETE, url, status=404)
+    with pytest.raises(SaplingError) as err:
+        client.delete_styleguide_ruleset('Missing')
+    assert err.value.status_code == 404
 
 
 @responses.activate
