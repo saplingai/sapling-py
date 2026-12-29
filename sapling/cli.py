@@ -12,6 +12,7 @@ import re
 import sys
 import time
 
+from . import _bulk
 from .client import SaplingClient, SaplingError
 from .version import __version__
 
@@ -70,6 +71,9 @@ def _detector_error(error, hostname):
     # Responses can echo private text and URLs. Only use known codes and fixed links.
     message = f'Sapling API error HTTP {error.status_code}'
     code = error.code
+    if error.status_code == 409 and code == 'idempotency_conflict':
+        return (message + ' (idempotency_conflict). The key already identifies another request. '
+                'Check the original items, order and options before retrying.')
     if code in ('aidetect_version_unavailable', 'invalid_request', 'invalid_api_key',
                 'rate_limited', 'payment_required', 'credits_depleted', 'monthly_billing_limit',
                 'key_expired', 'subscription_expired', 'trial_daily_limit'):
@@ -459,6 +463,95 @@ def _cmd_eval_detect(args, out, stdin):
     return EXIT_OK
 
 
+def _bulk_records(path):
+    try:
+        with open(path, encoding='utf-8-sig') as handle:
+            for position, (line, row) in enumerate(_eval_records(handle, False)):
+                if line != position:
+                    raise _bulk.BulkError('remove blank lines so indexes match the input rows')
+                yield row
+    except (OSError, UnicodeError):
+        raise _bulk.BulkError('could not read the bulk input as UTF-8 JSONL') from None
+    except ValueError as exc:
+        # The parser reports only the line number, never a path, field or document.
+        raise _bulk.BulkError(str(exc)) from None
+
+
+def _bulk_result(row):
+    # IDs, errors, callback metadata, sentences and text are private. Correlate by index.
+    summary = {'index': row['index'], 'status': row['status']}
+    if row['status'] == 'failed':
+        return summary
+    result = row['result']
+    status = _eval_status(result)
+    score = result.get('score')
+    if status == 'eligible':
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and 0 <= score <= 1:
+            summary.update(score=score, verdict=result['verdict'])
+        else:
+            status = 'unknown'
+    summary['review_status'] = status
+    version = result.get('version')
+    if isinstance(version, str) and re.fullmatch(r'(?:ml)?[0-9]{8}|v[0-9]{1,15}', version):
+        summary['version'] = version
+    return summary
+
+
+def _cmd_bulk_detect(args, out):
+    if args.timeout <= 0:
+        raise _bulk.BulkError('--timeout must be positive')
+    if args.bulk_action == 'submit':
+        key = args.idempotency_key
+        if key is None:
+            key = os.environ.get('SAPLING_IDEMPOTENCY_KEY')
+        options = dict(idempotency_key=key, strict_version=args.strict_version,
+                       version=args.model_version, lang=args.lang)
+        records = _bulk_records(args.dataset)
+        if not args.live:
+            plan = _bulk.submission(records, **options)
+            items = plan.get('submission', plan)['items']
+            summary = dict(dry_run=True, total_items=len(items),
+                           total_chars=sum(len(row['text']) for row in items),
+                           items_with_id=sum('id' in row for row in items))
+            if args.json:
+                _print_json(summary, out)
+            else:
+                out.write('Dry run (no API calls). Live jobs are paid and temporarily store '
+                          'text.\n' + ' '.join(f'{k}={v}' for k, v in summary.items()) + '\n')
+            return EXIT_OK
+        if not key:
+            raise _bulk.BulkError('save a unique submission key before --live and set '
+                                  'SAPLING_IDEMPOTENCY_KEY or --idempotency-key')
+        job = _make_client(args).aidetect_bulk(records, **options)
+    elif args.bulk_action == 'status':
+        client = _make_client(args)
+        if args.wait is None:
+            job = client.aidetect_bulk_status(args.bulk_id)
+        else:
+            job = client.wait_for_aidetect_bulk(args.bulk_id, timeout=args.wait)
+    else:
+        failed = False
+        rows = _make_client(args).iter_aidetect_bulk_results(
+            args.bulk_id, offset=args.offset, page_size=args.page_size,
+            expected_version=args.expected_version)
+        for row in rows:
+            failed |= row['status'] == 'failed'
+            out.write(json.dumps(_bulk_result(row)) + '\n')
+        return EXIT_CHECK_FAILED if failed else EXIT_OK
+
+    fields = ('bulk_id', 'status', 'total_items', 'total_chars', 'succeeded', 'failed', 'pending')
+    summary = {field: job[field] for field in fields}
+    if isinstance(job.get('idempotency_replayed'), bool):
+        summary['idempotency_replayed'] = job['idempotency_replayed']
+    if isinstance(job.get('expires_at'), int) and not isinstance(job['expires_at'], bool):
+        summary['expires_at'] = job['expires_at']
+    if args.json:
+        _print_json(summary, out)
+    else:
+        out.write(' '.join(f'{k}={v}' for k, v in summary.items()) + '\n')
+    return EXIT_CHECK_FAILED if job['status'] in ('partial', 'failed') else EXIT_OK
+
+
 def _cmd_edits(args, out, stdin, spellcheck_only=False):
     client = _make_client(args)
     text = _read_text(args, stdin=stdin)
@@ -696,12 +789,39 @@ def _cmd_models(args, out, stdin):
     return EXIT_OK
 
 
+def _bulk_parser(sub, common):
+    bulk = sub.add_parser('bulk-detect', help='Submit or resume a paid asynchronous detector job.')
+    actions = bulk.add_subparsers(dest='bulk_action', required=True)
+    submit = actions.add_parser(
+        'submit', parents=[common], allow_abbrev=False, help='Validate JSONL or submit one job.',
+        description='Offline by default. Live submission uses paid scoring and temporarily stores '
+                    'text. For zero retention use synchronous detection.')
+    submit.add_argument('dataset', help='UTF-8 JSONL with text and optional unique id per row.')
+    mode = submit.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='Check without API calls (default).')
+    mode.add_argument('--live', action='store_true', help='Submit one paid job and print its ID.')
+    submit.add_argument('--idempotency-key', help='Submission ID or SAPLING_IDEMPOTENCY_KEY.')
+    submit.add_argument('--lang', help='Detector language code or auto.')
+    submit.add_argument('--model-version', help='Requested detector version.')
+    submit.add_argument('--strict-version', action='store_true', default=None,
+                        help='Require --model-version for all successful results.')
+    status = actions.add_parser('status', parents=[common], help='Check a saved job ID.')
+    status.add_argument('bulk_id', help='UUID from the job receipt.')
+    status.add_argument('--wait', type=int, metavar='SECONDS', help='Wait up to this many seconds.')
+    results = actions.add_parser(
+        'results', parents=[common], help='Stream finished results as text-free JSONL by index.')
+    results.add_argument('bulk_id', help='UUID from the job receipt.')
+    results.add_argument('--offset', type=int, default=0, help='First zero-based index to read.')
+    results.add_argument('--page-size', type=int, default=100, help='Items per GET (1–1,000).')
+    results.add_argument('--expected-version', help='Also verify each successful model version.')
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--api-key', help='Sapling API key (defaults to SAPLING_API_KEY env var).')
     common.add_argument('--hostname', help='Custom API hostname (e.g. for self-hosted deployments).')
     common.add_argument('--timeout', type=int, default=120, help='Request timeout in seconds.')
-    common.add_argument('--json', action='store_true', help='Print raw JSON response.')
+    common.add_argument('--json', action='store_true', help='Print JSON output.')
 
     parser = argparse.ArgumentParser(
         prog='sapling',
@@ -709,6 +829,7 @@ def build_parser():
     )
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     sub = parser.add_subparsers(dest='command', required=True)
+    _bulk_parser(sub, common)
 
     p_detect = sub.add_parser('detect', parents=[common], help='Run AI content detection.')
     p_detect.add_argument('text', nargs='?', help='Text to check (or "-" to read stdin).')
@@ -844,6 +965,8 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == 'bulk-detect':
+            return _cmd_bulk_detect(args, out)
         if args.command == 'detect':
             return _cmd_detect(args, out, stdin)
         if args.command == 'eval-detect':
@@ -870,15 +993,33 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
             return _cmd_models(args, out, stdin)
         raise ValueError(f'unknown command: {args.command}')
     except SaplingError as exc:
-        if args.command in ('detect', 'eval-detect'):
-            err.write(_detector_error(exc, args.hostname) + '\n')
+        if args.command in ('detect', 'eval-detect', 'bulk-detect'):
+            message = _detector_error(exc, args.hostname)
+            if (args.command == 'bulk-detect' and args.bulk_action == 'submit'
+                    and exc.status_code >= 500):
+                message += '. A paid job may exist. Retry only with the same key and request.'
+            err.write(message + '\n')
             return EXIT_ERROR
         error_code = exc.code
         code = f' ({error_code})' if error_code else ''
         detail = '' if args.command == 'review' else f': {exc.body}'
         err.write(f'Sapling API error HTTP {exc.status_code}{code}{detail}\n')
         return EXIT_ERROR
+    except _bulk.BulkError as exc:
+        err.write(f'Error: {exc}\n')
+        return EXIT_ERROR
     except (OSError, ValueError, json.JSONDecodeError) as exc:
+        if args.command == 'bulk-detect':
+            if not (args.api_key or os.environ.get('SAPLING_API_KEY')):
+                err.write('Set SAPLING_API_KEY in the server environment.\n')
+            elif args.bulk_action == 'submit':
+                err.write('Submission unconfirmed. A paid job may exist. Check before retrying '
+                          'with the same key, items and options.\n')
+            elif isinstance(exc, TimeoutError):
+                err.write('Polling timed out. Resume status with the same bulk_id.\n')
+            else:
+                err.write('Bulk read stopped. Resume with the same bulk_id.\n')
+            return EXIT_ERROR
         if args.command == 'detect' and isinstance(exc, (OSError, UnicodeError)):
             err.write('Error: check your input file and detector connection.\n')
         elif args.command == 'eval-detect' and isinstance(exc, OSError):

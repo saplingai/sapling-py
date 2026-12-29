@@ -2,6 +2,7 @@
 
 Use the [Sapling API](https://sapling.ai/docs/) from Python or the command line.
 [Try the detector tools without a key](#quickstart).
+For larger workloads, [submit and resume a bulk job](#submit-and-resume-a-bulk-detection-job).
 
 **The free API trial includes Edits but excludes AI Detector and Plagiarism.**
 Both require [paid API access](https://sapling.ai/docs/api/pricing/) even for
@@ -259,6 +260,93 @@ sapling chunk --file long-doc.txt --max-length 500
 
 Flags like `--fail-above`, `--fail-on-pii`, `--fail-on-edits`, and `--fail-on-plagiarism`
 exit with status `2` when triggered, making the CLI easy to wire into CI checks.
+
+### Submit and resume a bulk detection job
+
+Use [asynchronous detection](https://sapling.ai/docs/api/detector/#asynchronous-bulk-ai-detection)
+for up to 1,000 text documents, 200,000 characters per item and 1,000,000 in total.
+**Live jobs require paid access and temporarily store text.** For zero retention,
+use synchronous `client.aidetect(..., zero_retention=True)`.
+
+In `sapling-py` 4.19+, validate a UTF-8 JSONL file locally without a key.
+Use one object per line with `text` and an optional unique `id` of 1–128 characters.
+Choose opaque IDs. Preserve the original file and order so you can match results.
+Try this in an empty directory.
+
+```sh
+printf '%s\n' '{"id":"doc-1","text":"A sample document."}' > documents.jsonl
+sapling bulk-detect submit documents.jsonl --dry-run --json
+```
+
+The CLI defaults to this offline check. Review the item and character counts.
+Use your real input when ready to pay for scoring.
+Before a paid submission, set `SAPLING_API_KEY` on your server. Generate a UUID
+once and save it with your input and options as `SAPLING_IDEMPOTENCY_KEY`. Keep
+it separate from your API credential. Submit once and save the returned `bulk_id`.
+
+```sh
+sapling bulk-detect submit documents.jsonl --live --json
+```
+
+Set `BULK_ID` to the saved UUID from the receipt. After a timeout, restart
+from the status check. These commands only read the existing job.
+
+```sh
+sapling bulk-detect status "$BULK_ID" --wait 300 --json
+sapling bulk-detect results "$BULK_ID" --page-size 100 --offset 0
+```
+
+Results stream as JSONL in input order. Match each row by its zero-based `index`,
+including failures. Resume with `--offset` set to the next unprocessed index.
+The CLI omits IDs, text and raw errors. It withholds scores when language,
+confidence or verdict information is missing or unsuitable. Use results for human
+review, including mixed verdicts. A score cannot establish authorship.
+
+A job summary exits 2 for a partial or failed job. Results exit 2 if the rows
+read include failures. Exit 1 means the command could not finish. Previously
+emitted rows remain available. Without `--wait`, status reports one snapshot.
+
+In Python, save the job ID before polling. Keep raw responses private. The SDK
+preserves the original IDs, detailed results and item errors.
+
+```python
+import json
+import os
+from sapling import SaplingClient
+
+client = SaplingClient(os.environ['SAPLING_API_KEY'])
+with open('documents.jsonl', encoding='utf-8') as source:
+    items = [json.loads(line) for line in source]
+job = client.aidetect_bulk(
+    items, idempotency_key=os.environ['SAPLING_IDEMPOTENCY_KEY'],
+)
+bulk_id = job['bulk_id']  # Save this with the input records before waiting.
+```
+
+```python
+status = client.wait_for_aidetect_bulk(bulk_id, timeout=300, poll_interval=5)
+for row in client.iter_aidetect_bulk_results(bulk_id, offset=0, page_size=100):
+    print(row['index'], row['status'])
+```
+
+For single reads, use `client.aidetect_bulk_status(bulk_id)` and
+`client.aidetect_bulk_results(bulk_id, offset=0, limit=100)`. Polling stops
+on HTTP errors or raises `TimeoutError` when the wait expires.
+
+**If the submit response is lost**, a job may already exist. The client never
+retries automatically. While the job exists, repeat the identical keyed request
+using the same API credential. A replay returns the original `bulk_id` and
+`idempotency_replayed: true`. Changes to the input, order, IDs or options can
+return HTTP 409. Changing keys or retrying after purge can start another paid job.
+Results expire 48 hours after completion. Stalled jobs can expire after seven days.
+
+The CLI requires a submission key for `--live`. Python also accepts unkeyed
+submissions, which have no replay protection. Keyed requests require
+`supports_bulk_idempotency: true` in the model catalog. A single catalog GET
+also checks strict support if you set `version` and `strict_version=True`
+(`--model-version` and `--strict-version`). On resumed reads, pass
+`expected_version` or `--expected-version` to check a known pin even when
+a page omits pin metadata. A failed row has no score to verify.
 
 ### Validate a detector dataset offline
 
