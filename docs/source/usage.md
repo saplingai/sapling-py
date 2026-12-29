@@ -294,7 +294,9 @@ for row in client.iter_aidetect_bulk_results(bulk_id, offset=0, page_size=100):
 
 For single reads, use `client.aidetect_bulk_status(bulk_id)` and
 `client.aidetect_bulk_results(bulk_id, offset=0, limit=100)`. Polling stops
-on HTTP errors or raises `TimeoutError` when the wait expires.
+on HTTP errors or raises `TimeoutError` when the wait expires. This also bounds
+slow status responses. A blocked GET can finish in the background after timeout.
+Resume polling with the saved ID. The job continues on the server.
 
 **If the submit response is lost**, a job may already exist. The client never
 retries automatically. While the job exists, repeat the identical keyed request

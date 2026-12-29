@@ -42,13 +42,17 @@ def _hosted_api(hostname):
     return not hostname or hostname.rstrip('/').lower() == 'https://api.sapling.ai'
 
 
+def _missing_key_message(hostname):
+    message = 'API key required. Set SAPLING_API_KEY in your server environment.'
+    if _hosted_api(hostname):
+        message += ' Manage API keys at https://sapling.ai/api_settings.'
+    return message
+
+
 def _make_client(args, require_key=True):
     api_key = args.api_key or os.environ.get('SAPLING_API_KEY', '')
     if require_key and not api_key:
-        message = 'API key required. Set SAPLING_API_KEY in your environment.'
-        if _hosted_api(args.hostname):
-            message += ' Get a private key at https://sapling.ai/api_settings.'
-        raise ValueError(message)
+        raise ValueError(_missing_key_message(args.hostname))
     return SaplingClient(
         api_key=api_key,
         timeout=args.timeout,
@@ -470,8 +474,14 @@ def _bulk_records(path):
                 if line != position:
                     raise _bulk.BulkError('remove blank lines so indexes match the input rows')
                 yield row
-    except (OSError, UnicodeError):
-        raise _bulk.BulkError('could not read the bulk input as UTF-8 JSONL') from None
+    except FileNotFoundError:
+        raise _bulk.BulkError('bulk input file not found') from None
+    except PermissionError:
+        raise _bulk.BulkError('permission denied reading the bulk input file') from None
+    except UnicodeError:
+        raise _bulk.BulkError('bulk input must be UTF-8 JSONL') from None
+    except OSError:
+        raise _bulk.BulkError('could not read the bulk input file') from None
     except ValueError as exc:
         # The parser reports only the line number, never a path, field or document.
         raise _bulk.BulkError(str(exc)) from None
@@ -1011,14 +1021,15 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.command == 'bulk-detect':
             if not (args.api_key or os.environ.get('SAPLING_API_KEY')):
-                err.write('Set SAPLING_API_KEY in the server environment.\n')
+                err.write(_missing_key_message(args.hostname) + '\n')
             elif args.bulk_action == 'submit':
                 err.write('Submission unconfirmed. A paid job may exist. Check before retrying '
                           'with the same key, items and options.\n')
             elif isinstance(exc, TimeoutError):
                 err.write('Polling timed out. Resume status with the same bulk_id.\n')
             else:
-                err.write('Bulk read stopped. Resume with the same bulk_id.\n')
+                err.write('Bulk read stopped. Check your connection and server settings. '
+                          'Resume with the same bulk_id.\n')
             return EXIT_ERROR
         if args.command == 'detect' and isinstance(exc, (OSError, UnicodeError)):
             err.write('Error: check your input file and detector connection.\n')

@@ -1,8 +1,10 @@
-"""Validation shared by the asynchronous detector client and its offline CLI plan."""
+"""Polling and validation for the asynchronous detector client and CLI."""
 
 import re
+import time
 from collections.abc import Iterable
-from threading import TIMEOUT_MAX
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from threading import Thread, TIMEOUT_MAX
 from urllib.parse import urlsplit
 
 TERMINAL = ('succeeded', 'partial', 'failed')
@@ -11,6 +13,7 @@ _UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', re.I)
 _VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,15}')
 _INVALID_TEXT = re.compile(r'[\x00\ud800-\udfff]')
 _VISIBLE = re.compile(r'[^\s\u200b\u2060\ufeff\u00ad]')
+_TIMED_OUT = 'bulk polling timed out. Resume with the same bulk_id'
 
 
 class BulkError(ValueError):
@@ -25,6 +28,61 @@ def check_seconds(value, field):
     if (not isinstance(value, (int, float)) or isinstance(value, bool)
             or not 0 < value <= TIMEOUT_MAX):
         raise BulkError(f'{field} must be a positive finite number of seconds')
+
+
+def poll_timeout(configured, remaining):
+    """Preserve separate Requests connect/read limits while bounding each poll."""
+    def cap(seconds):
+        if seconds is None:
+            return remaining
+        check_seconds(seconds, 'request timeout')
+        return min(seconds, remaining)
+
+    if isinstance(configured, tuple):
+        if len(configured) != 2:
+            raise BulkError('expected a pair of connect and read timeouts')
+        return cap(configured[0]), cap(configured[1])
+    return cap(configured)
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError(_TIMED_OUT) from None
+    return seconds
+
+
+def read_poll(deadline, send):
+    """Bound a single read-only status GET, including DNS, headers and a slow body."""
+    result = Future()
+
+    def read():
+        try:
+            with send() as response:
+                remaining(deadline)
+                body = bytearray()
+                # Status JSON is small. Stop a trickling response at the next byte.
+                for chunk in response.iter_content(chunk_size=1):
+                    remaining(deadline)
+                    body.extend(chunk)
+            result.set_result((response, body))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    # Requests limits socket inactivity. A blocked resolver or a steady trickle
+    # can outlast that limit. Never wait on a stuck transport during shutdown.
+    remaining(deadline)
+    Thread(target=read, daemon=True).start()
+    try:
+        reply = result.result(timeout=remaining(deadline))
+    except FutureTimeout:
+        raise TimeoutError(_TIMED_OUT) from None
+    except Exception:
+        # A socket timeout can fire just as the polling deadline elapses.
+        remaining(deadline)
+        raise
+    remaining(deadline)
+    return reply
 
 
 def job_id(value):

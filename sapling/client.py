@@ -48,8 +48,8 @@ class SaplingClient:
 
     :param api_key: 32-character API key
     :type api_key: str
-    :param timeout: Timeout for API call in seconds. Defaults to 120 seconds.
-    :type timeout: int
+    :param timeout: Timeout in seconds or a ``(connect, read)`` pair. Defaults to 120 seconds.
+    :type timeout: float | tuple
     :param hostname: Hostname override for SDK and self-hosted deployments.
     :type hostname: str
     :param pathname: Pathname override for SDK and self-hosted deployments as well as version requirements.
@@ -108,13 +108,14 @@ class SaplingClient:
             # An observer failure must not make a billable success look retryable.
             logging.getLogger(__name__).warning('Rate-limit callback failed')
 
-    def _parse_response(self, resp, *, include_error_body=True):
+    def _parse_response(self, resp, *, include_error_body=True, body=None):
         if not 200 <= resp.status_code < 300:
-            raise SaplingError(resp.status_code, resp.text, include_body=include_error_body)
-        if not resp.content:
-            return None
+            text = resp.text if body is None else body.decode('utf-8', errors='replace')
+            raise SaplingError(resp.status_code, text, include_body=include_error_body)
         try:
-            return resp.json()
+            if body is not None:
+                return json.loads(body)
+            return resp.json() if resp.content else None
         except ValueError:
             return None
 
@@ -130,7 +131,7 @@ class SaplingClient:
         return request
 
     def _request(self, url, data, *, method='POST', upload=None, bearer=False, params=None,
-                 timeout=None):
+                 poll_deadline=None):
         '''
         Sends JSON or a multipart upload and returns the parsed JSON body.
 
@@ -143,7 +144,7 @@ class SaplingClient:
             omit error bodies from the exception message. The body is still
             available through ``SaplingError.body`` for private inspection.
         :param params: Optional query parameters.
-        :param timeout: Optional timeout override for a bounded poll.
+        :param poll_deadline: Optional monotonic deadline for a read-only status poll.
         :rtype: dict, list, or None
         :raises SaplingError: If the API responds with a non-2xx status code.
         '''
@@ -157,10 +158,17 @@ class SaplingClient:
             options['json'] = data
         if params is not None:
             options['params'] = params
-        timeout = self.timeout if timeout is None else timeout
-        resp = self.session.request(method, url, timeout=timeout, **options)
+        body = None
+        if poll_deadline is None:
+            resp = self.session.request(method, url, timeout=self.timeout, **options)
+        else:
+            def read_status():
+                timeout = _bulk.poll_timeout(self.timeout, _bulk.remaining(poll_deadline))
+                return self.session.request('GET', url, timeout=timeout, stream=True, **options)
+
+            resp, body = _bulk.read_poll(poll_deadline, read_status)
         self._report_rate_limit(resp, url)
-        return self._parse_response(resp, include_error_body=not bearer)
+        return self._parse_response(resp, include_error_body=not bearer, body=body)
 
     def _get(self, url, *, auth=None):
         '''
@@ -2091,11 +2099,11 @@ class SaplingClient:
         _bulk.check_receipt(job, data)
         return job
 
-    def _bulk_status(self, bulk_id, timeout=None):
+    def _bulk_status(self, bulk_id, deadline=None):
         self._require_bearer_key()
         identifier = _bulk.job_id(bulk_id)
         url = self.url_endpoint + 'aidetect/bulk/' + identifier
-        job = self._request(url, None, method='GET', bearer=True, timeout=timeout)
+        job = self._request(url, None, method='GET', bearer=True, poll_deadline=deadline)
         _bulk.check_status(job, identifier)
         return job
 
@@ -2114,6 +2122,8 @@ class SaplingClient:
         '''
         Poll an existing job until it finishes. HTTP errors propagate immediately.
         Resume with the same job ID after a timeout. This method never submits a job.
+        The deadline bounds the wait even if the server trickles a response.
+        A blocked status GET may finish in the background. No further polls are sent.
 
         :param bulk_id: Job UUID from :meth:`aidetect_bulk`.
         :param timeout: Positive polling budget in seconds (default 300).
@@ -2126,14 +2136,11 @@ class SaplingClient:
         _bulk.check_seconds(poll_interval, 'poll_interval')
         deadline = time.monotonic() + timeout
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError('bulk polling timed out. Resume with the same bulk_id')
-            budget = remaining if self.timeout is None else min(remaining, self.timeout)
-            job = self._bulk_status(bulk_id, timeout=budget)
+            job = self._bulk_status(bulk_id, deadline=deadline)
+            remaining = _bulk.remaining(deadline)
             if job['status'] in _bulk.TERMINAL:
                 return job
-            time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
+            time.sleep(min(poll_interval, remaining))
 
     def aidetect_bulk_results(self, bulk_id, *, offset=0, limit=100, expected_version=None):
         '''
