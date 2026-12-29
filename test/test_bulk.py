@@ -1,11 +1,14 @@
 """Exercise the asynchronous detector without live submissions."""
 
+import io
 import json
 
 import pytest
+import requests
 import responses
 
 from sapling import SaplingClient, SaplingError
+from sapling.cli import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK, main
 
 KEY = 'a' * 32
 RETRY = 'private-retry-key'
@@ -208,3 +211,122 @@ def test_resumed_stream_validates_manual_pin_and_consistency_between_pages(clien
     assert next(stream) == ROWS[0] and next(stream) == ROWS[1]
     with pytest.raises(ValueError, match='changed'):
         next(stream)
+
+
+@pytest.fixture
+def documents(tmp_path):
+    path = tmp_path / 'private-documents.jsonl'
+    path.write_text('\n'.join(map(json.dumps, INPUT)), encoding='utf-8-sig')
+    return str(path)
+
+
+@pytest.fixture
+def run(monkeypatch):
+    monkeypatch.setenv('SAPLING_API_KEY', KEY)
+    monkeypatch.setenv('SAPLING_IDEMPOTENCY_KEY', RETRY)
+
+    def invoke(*args, expected=EXIT_OK):
+        out, err = io.StringIO(), io.StringIO()
+        code = main(['bulk-detect', *args], stdout=out, stderr=err)
+        text = out.getvalue() + err.getvalue()
+        assert all(value not in text for value in (KEY, 'private', RETRY, 'evil.invalid'))
+        assert code == expected
+        if expected == EXIT_ERROR:
+            assert err.getvalue()
+        else:
+            assert not err.getvalue()
+        return out.getvalue(), err.getvalue()
+    return invoke
+
+
+@responses.activate
+def test_cli_offline_is_default_even_with_keys_and_live_needs_both(run, documents, monkeypatch):
+    out, _ = run('submit', documents)
+    assert 'temporarily store' in out and 'no API calls' in out
+    monkeypatch.delenv('SAPLING_IDEMPOTENCY_KEY')
+    _, error = run('submit', documents, '--live', expected=EXIT_ERROR)
+    assert 'SAPLING_IDEMPOTENCY_KEY' in error
+    monkeypatch.delenv('SAPLING_API_KEY')
+    _, error = run('submit', documents, '--live', '--idempotency-key', RETRY, expected=EXIT_ERROR)
+    assert 'SAPLING_API_KEY' in error
+    out, _ = run('submit', documents, '--dry-run', '--model-version', 'v1', '--strict-version',
+                 '--json')
+    assert json.loads(out) == dict(dry_run=True, total_items=3, total_chars=24, items_with_id=1)
+    assert not responses.calls
+
+
+@pytest.mark.parametrize('raw', [
+    b'{"text":"private"}\n{"text":"private","text":"two"}',
+    b'{"text":"private"}\n\n{"text":"two"}', b'{"text":"private"}\n\xff', b'[]', b'',
+])
+@responses.activate
+def test_cli_malformed_late_input_never_starts_a_job(run, tmp_path, raw):
+    path = tmp_path / 'private.jsonl'
+    path.write_bytes(raw)
+    for mode in ('--dry-run', '--live'):
+        out, _ = run('submit', str(path), mode, expected=EXIT_ERROR)
+        assert not out and not responses.calls
+
+
+@responses.activate
+def test_cli_receipt_and_resume_emit_only_safe_fields(run, documents):
+    job = dict(QUEUED, idempotency_replayed=False, callback={'secret': 'private'}, **PIN)
+    responses.add(responses.GET, MODEL, json=CAPABILITIES)
+    responses.add(responses.POST, BULK, status=202, json=job)
+    out, _ = run('submit', documents, '--live', '--json', '--model-version', 'v1',
+                 '--strict-version')
+    assert json.loads(out) == dict(QUEUED, idempotency_replayed=False)
+    assert json.loads(responses.calls[1].request.body) == dict(
+        PIN, submission=dict(items=INPUT, idempotency_key=RETRY))
+    responses.add(responses.GET, STATUS, json=dict(PARTIAL, callback={'url': 'private'}))
+    out, _ = run('status', JOB, '--wait', '3', '--json', expected=EXIT_CHECK_FAILED)
+    assert json.loads(out) == PARTIAL
+    register(page())
+    register(page(offset=2))
+    out, _ = run('results', JOB, '--page-size', '2', expected=EXIT_CHECK_FAILED)
+    rows = list(map(json.loads, out.splitlines()))
+    assert rows[0] == dict(index=0, status='succeeded', review_status='eligible',
+                           verdict='mixed', score=0.65, version='v1')
+    assert rows[1] == dict(index=1, status='failed')
+    assert rows[2] == dict(index=2, status='succeeded', review_status='low_confidence',
+                           version='v1')
+    out, _ = run('results', JOB, '--page-size', '2', '--offset', '2', '--expected-version', 'v1')
+    assert json.loads(out) == rows[2]
+    assert [c.request.method for c in responses.calls].count('POST') == 1
+
+
+@responses.activate
+def test_cli_interrupted_page_preserves_completed_rows_without_requeuing(run):
+    register(page())
+    responses.add(responses.GET, RESULTS + '?offset=2&limit=2',
+                  body=requests.ConnectionError('private'))
+    out, err = run('results', JOB, '--page-size', '2', expected=EXIT_ERROR)
+    assert [json.loads(r)['index'] for r in out.splitlines()] == [0, 1]
+    assert 'Resume' in err and 'bulk_id' in err
+    assert [c.request.method for c in responses.calls] == ['GET', 'GET']
+
+
+@pytest.mark.parametrize('status,code,expected', [
+    (402, 'payment_required', 'tab=billing'), (409, 'idempotency_conflict', 'original items'),
+    (429, 'rate_limited', 'rate_limited'), (503, 'private', '503'),
+])
+@responses.activate
+def test_cli_no_key_or_document_in_payment_conflict_and_retry_errors(
+        run, documents, status, code, expected):
+    responses.add(responses.GET, MODEL, json=CAPABILITIES)
+    payload = {'code': code, 'msg': KEY + 'private', 'billing_url': 'https://evil.invalid'}
+    responses.add(responses.POST, BULK, status=status, headers={'Retry-After': '300'}, json=payload)
+    out, err = run('submit', documents, '--live', expected=EXIT_ERROR)
+    assert not out and expected in err
+    if status == 503:
+        assert 'same key' in err
+    assert [c.request.method for c in responses.calls] == ['GET', 'POST']
+
+
+@responses.activate
+def test_cli_ambiguous_submit_has_no_automatic_retry(run, documents):
+    responses.add(responses.GET, MODEL, json=CAPABILITIES)
+    responses.add(responses.POST, BULK, body=requests.ReadTimeout('private ' + KEY))
+    out, err = run('submit', documents, '--live', expected=EXIT_ERROR)
+    assert not out and 'same key' in err and 'paid job may exist' in err
+    assert [c.request.method for c in responses.calls] == ['GET', 'POST']
