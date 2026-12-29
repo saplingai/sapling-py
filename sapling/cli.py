@@ -500,6 +500,7 @@ def _cmd_review(args, out, stdin):
         control_chars = any(ord(c) < 32 or ord(c) == 127 for c in name)
         if not name or len(name.casefold()) > 100 or control_chars:
             raise ValueError('--ruleset requires a saved ruleset name of 1 to 100 characters')
+        args.ruleset = name
     limit = 10000 if args.ruleset else 20000 if args.rubric else 100000
     if not text.strip() or '\x00' in text or len(text) > limit:
         raise ValueError(f'review requires 1 to {limit} characters of nonblank text without NUL')
@@ -522,7 +523,9 @@ def _cmd_review(args, out, stdin):
     if args.ruleset:
         guide = client.styleguide(text, ruleset=args.ruleset)
         violations = guide.get('violations') if isinstance(guide, dict) else None
-        if not isinstance(violations, list) or guide.get('compliant') is not (violations == []):
+        compliant = guide.get('compliant') if isinstance(guide, dict) else None
+        if (not isinstance(violations, list) or not isinstance(compliant, bool)
+                or compliant != (not violations)):
             raise ValueError('invalid styleguide response')
         report['styleguide'] = guide
         lines.append(f'ruleset_violations={len(violations)}')
@@ -538,7 +541,7 @@ def _cmd_review(args, out, stdin):
         dimensions = rubric.get('dimensions') if isinstance(rubric, dict) else None
         names = ('clarity', 'coherence', 'correctness', 'concision')
         if not isinstance(dimensions, dict) or any(
-                type(value) is not int or not 1 <= value <= 5
+                not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 5
                 for value in [overall] + [dimensions.get(name) for name in names]):
             raise ValueError('missing or invalid rubric scores')
         report['quality'] = quality

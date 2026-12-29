@@ -90,7 +90,7 @@ def test_review_explicit_checks(tmp_path, minimum, failed):
     }}}
     for path, response in [('edits', grammar), ('styleguide', guide), ('quality', quality)]:
         responses.add(responses.POST, BASE + path, json=response)
-    code, out, err = _run(['review', '--file', str(file), '--ruleset', 'Editorial',
+    code, out, err = _run(['review', '--file', str(file), '--ruleset', '  House \t Editorial  ',
                            '--fail-on-style', '--rubric', '--min-score', str(minimum),
                            '--json', '--api-key', API_KEY])
     assert code == EXIT_CHECK_FAILED and not err
@@ -98,9 +98,36 @@ def test_review_explicit_checks(tmp_path, minimum, failed):
                                'failed_checks': failed}
     calls = [json.loads(call.request.body) for call in responses.calls]
     assert len(calls) == 3
-    assert calls[1] == {'key': API_KEY, 'text': '🚲 A draft.', 'ruleset': 'Editorial'}
+    assert calls[1] == {'key': API_KEY, 'text': '🚲 A draft.', 'ruleset': 'House Editorial'}
     assert calls[2] == {'key': API_KEY, 'text': '🚲 A draft.', 'rubric': True}
     assert file.read_text(encoding='utf8') == '🚲 A draft.'
+
+
+@pytest.mark.parametrize('compliant,violations', [
+    (1, []), (0, [{}]), (None, []), (True, [{}]), (False, []), (True, {}),
+])
+@responses.activate
+def test_review_requires_boolean_compliance_consistent_with_violations(compliant, violations):
+    responses.add(responses.POST, BASE + 'edits', json={'edits': []})
+    responses.add(responses.POST, BASE + 'styleguide',
+                  json={'compliant': compliant, 'violations': violations})
+    code, out, err = _run(['review', 'Draft.', '--ruleset', 'House', '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and 'styleguide' in err
+
+
+@pytest.mark.parametrize('field,value', [('overall', True), ('overall', 3.0),
+                                         ('clarity', False), ('clarity', 4.0)])
+@responses.activate
+def test_review_requires_integer_rubric_scores(field, value):
+    rubric = {'overall': 4, 'dimensions': {
+        'clarity': 5, 'coherence': 4, 'correctness': 4, 'concision': 4,
+    }}
+    target = rubric if field == 'overall' else rubric['dimensions']
+    target[field] = value
+    responses.add(responses.POST, BASE + 'edits', json={'edits': []})
+    responses.add(responses.POST, BASE + 'quality', json={'rubric': rubric})
+    code, out, err = _run(['review', 'Draft.', '--rubric', '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and 'rubric' in err
 
 
 @pytest.mark.parametrize('args', [
