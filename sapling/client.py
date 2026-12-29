@@ -1,5 +1,6 @@
 import json
 import logging
+import ntpath
 import uuid
 from collections.abc import Iterable
 
@@ -112,23 +113,34 @@ class SaplingClient:
         except ValueError:
             return None
 
-    def _request(self, url, data, *, method='POST'):
+    def _authorize_upload(self, request):
+        # Explicit auth keeps requests from substituting credentials from .netrc.
+        request.headers['Authorization'] = f'Bearer {self.api_key}'
+        return request
+
+    def _request(self, url, data, *, method='POST', upload=None):
         '''
-        Sends JSON to the Sapling API and returns the parsed JSON body.
+        Sends JSON or a multipart upload and returns the parsed JSON body.
 
         :param url: Fully-qualified endpoint URL.
         :type url: str
         :param data: JSON-serializable request body.
         :type data: dict
+        :param upload: Optional (filename, bytes) pair for a multipart request.
         :rtype: dict, list, or None
         :raises SaplingError: If the API responds with a non-2xx status code.
         '''
-        resp = self.session.request(
-            method,
-            url,
-            json=data,
-            timeout=self.timeout,
-        )
+        if upload is None:
+            options = {'json': data}
+        else:
+            # A redirect can replay both the private key and the document.
+            options = {
+                'auth': self._authorize_upload,
+                'data': {'jsonParams': json.dumps(data)},
+                'files': {'file': upload},
+                'allow_redirects': False,
+            }
+        resp = self.session.request(method, url, timeout=self.timeout, **options)
         self._report_rate_limit(resp, url)
         return self._parse_response(resp)
 
@@ -537,13 +549,14 @@ class SaplingClient:
         }
         self._request(url, data)
 
-    def _detector_request(self, url, data, strict_version):
+    def _detector_request(self, url, data, strict_version, *, upload=None):
         if strict_version is not None:
             if not isinstance(strict_version, bool):
                 raise TypeError('strict_version must be a boolean')
             data['strict_version'] = strict_version
+        options = {'upload': upload} if upload is not None else {}
         if not strict_version:
-            return self._request(url, data)
+            return self._request(url, data, **options)
 
         version = data.get('version')
         if not isinstance(version, str) or not version.strip() or version != version.strip():
@@ -556,7 +569,7 @@ class SaplingClient:
         if not isinstance(catalog, dict) or catalog.get('supports_strict_version') is not True:
             raise ValueError('server does not advertise strict_version support')
 
-        response = self._request(url, data)
+        response = self._request(url, data, **options)
         if 'texts' in data:
             results = response.get('results') if isinstance(response, dict) else None
             if not isinstance(results, list) or len(results) != len(data['texts']):
@@ -1883,6 +1896,77 @@ class SaplingClient:
             'job_description': job_description,
         }
         return self._request(url, data)
+
+    def file_aidetect(
+        self,
+        content: bytes,
+        filename: str,
+        *,
+        zero_retention=None,
+        create_report=None,
+        version=None,
+        strict_version=None,
+        return_usage=None,
+    ):
+        '''
+        Upload one document for AI detection. This method never opens a local file.
+
+        :param content: Nonempty document bytes, up to 30 MiB.
+        :param filename: Name ending in .pdf, .docx, .pptx, .odt, .txt, .md,
+            .html or .htm. Only the basename is sent.
+        :param zero_retention: Disable caching and retention of the extracted text.
+        :type zero_retention: bool
+        :param create_report: Save a shareable report with a private key.
+            Incompatible with ``zero_retention=True``.
+        :type create_report: bool
+        :param version: Exact model version. Requires ``strict_version=True``.
+        :type version: str
+        :param strict_version: Check server support before sending the upload
+            and verify the returned version as in :meth:`aidetect`.
+        :type strict_version: bool
+        :param return_usage: Request ``usage.characters`` as in :meth:`aidetect`.
+        :type return_usage: bool
+        :raises TypeError: Invalid argument type.
+        :raises ValueError: Invalid file, incompatible options or unverified pin.
+        :raises SaplingError: API errors or redirects. Uploads are never redirected.
+        :rtype: dict
+        :return: Detector response. When present, ``source.characters`` counts
+            normalized, extracted Unicode code points scored. ``source.truncated``
+            indicates whether the 200,000-character scoring cap cut the text.
+            A false value does not guarantee complete extraction.
+        '''
+        if not isinstance(content, bytes):
+            raise TypeError('content must be bytes')
+        if not content or len(content) > 30 * 1024 * 1024:
+            raise ValueError('content must be nonempty and at most 30 MiB')
+        if not isinstance(filename, str):
+            raise TypeError('filename must be a string')
+        # Strip both Windows and POSIX directory components on any platform.
+        name = ntpath.basename(filename)
+        stem, extension = ntpath.splitext(name)
+        if not name.isprintable() or not stem.strip() or extension.lower() not in (
+                '.pdf', '.docx', '.pptx', '.odt', '.txt', '.md', '.html', '.htm'):
+            raise ValueError('filename must have a supported document extension')
+
+        # Reject invalid header values here so a transport error cannot echo the key.
+        if (not isinstance(self.api_key, str) or not self.api_key or not self.api_key.isascii()
+                or not self.api_key.isprintable() or ' ' in self.api_key):
+            raise ValueError('file detection requires a valid API key')
+        data = {}
+        for key, value in (('zero_retention', zero_retention), ('create_report', create_report),
+                           ('return_usage', return_usage)):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise TypeError(f'{key} must be a boolean')
+                data[key] = value
+        if create_report and zero_retention:
+            raise ValueError('create_report and zero_retention cannot both be true')
+        if version is not None:
+            if strict_version is None or strict_version is False:
+                raise ValueError('file detection requires strict_version=True to set version')
+            data['version'] = version
+        return self._detector_request(self.url_endpoint + 'file-aidetect', data,
+                                      strict_version, upload=(name, content))
 
     def url_aidetect(
         self,

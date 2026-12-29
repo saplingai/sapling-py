@@ -149,6 +149,33 @@ usage = client.api_usage(start_days_back=6, end_days_back=0)
 print(usage['total_characters'], usage['by_endpoint'])
 ```
 
+### Upload a document for AI detection
+
+The [file endpoint](https://sapling.ai/docs/api/detector/#checking-files)
+requires paid access. Pass the document's bytes and a filename with the correct
+extension. The client sends the basename and never opens a local file. Use a
+generic filename to avoid sharing sensitive names.
+
+```python
+result = client.file_aidetect(
+    document_bytes, 'draft.pdf', zero_retention=True, return_usage=True,
+)
+source = result.get('source') or {}
+if source.get('truncated') is True:
+    print('Review the remainder of the document separately.')
+```
+
+Uploads support PDF, DOCX, PPTX, ODT, TXT, MD, HTML and HTM up to 30 MiB.
+Use documents with selectable text. When present, `source.characters` counts
+Unicode code points scored after extraction and normalization. The scoring
+limit is 200,000. A false `source.truncated` means the limit did not cut the
+text. Extraction can still miss content. Older servers may omit both fields.
+
+Use `version` only with `strict_version=True` to verify a model pin. The client
+checks server support before uploading. A shareable report retains text, so
+`create_report=True` and `zero_retention=True` cannot be combined. Keep results
+private and use them for human review. Repeating a request can incur a charge.
+
 ### Monitor throttling
 
 ```python

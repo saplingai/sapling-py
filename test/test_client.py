@@ -1,4 +1,6 @@
 import json
+from email import policy
+from email.parser import BytesParser
 
 import pytest
 import responses
@@ -714,6 +716,126 @@ def test_jd_match(client):
         'text': 'Python engineer resume',
         'job_description': 'Looking for Python engineer',
     }
+
+
+@responses.activate
+def test_file_aidetect_sends_bytes_and_basename_only(monkeypatch):
+    # A default .netrc entry must not replace the configured API key.
+    monkeypatch.setattr('requests.sessions.get_netrc_auth', lambda url: ('user', 'example'))
+    samples = []
+    client = SaplingClient(API_KEY, hostname='https://example.org/', pathname='custom',
+                           on_rate_limit=samples.append)
+    endpoint = 'https://example.org/custom/file-aidetect'
+    response = {'score': 0.3}  # Older servers omit source metadata.
+    responses.add(responses.POST, endpoint, json=response, headers=LIMIT_HEADERS)
+    content = b'%PDF-\n\x00\xff\r\n'
+    assert client.file_aidetect(content, r'C:\private\folder/draft.PDF') == response
+    assert len(responses.calls) == 1 and samples[0]['endpoint'] == 'file-aidetect'
+    request = responses.calls[0].request
+    assert request.url == endpoint
+    assert b'private' not in request.body and b'folder' not in request.body
+    assert _upload_parts(request) == ('draft.PDF', content, {})
+
+
+def _upload_parts(request):
+    assert request.headers['Authorization'] == 'Bearer ' + API_KEY
+    assert API_KEY not in request.url and API_KEY.encode() not in request.body
+    content_type = request.headers['Content-Type']
+    assert content_type.startswith('multipart/form-data;')
+    header = f'Content-Type: {content_type}\r\n\r\n'.encode('ascii')
+    message = BytesParser(policy=policy.default).parsebytes(header + request.body)
+    parts = {part.get_param('name', header='Content-Disposition'): part
+             for part in message.iter_parts()}
+    assert set(parts) == {'file', 'jsonParams'}
+    return (parts['file'].get_filename(), parts['file'].get_payload(decode=True),
+            json.loads(parts['jsonParams'].get_payload(decode=True)))
+
+
+@responses.activate
+def test_file_aidetect_preflights_each_strict_upload_and_preserves_source(client):
+    catalog = BASE + 'aidetect/models'
+    responses.add(responses.GET, catalog, json={'supports_strict_version': True})
+    responses.add(responses.GET, catalog, json={})
+    response = {'version': 'v1', 'source': {'characters': 200000, 'truncated': True},
+                'usage': {'characters': 200000}, 'score': 0.4}
+    responses.add(responses.POST, BASE + 'file-aidetect', json=response)
+    options = dict(strict_version=True, version='v1', zero_retention=True,
+                   create_report=False, return_usage=True)
+    assert client.file_aidetect(b'content', r'private\draft.docx', **options) == response
+    assert _upload_parts(responses.calls[1].request) == ('draft.docx', b'content', options)
+    with pytest.raises(ValueError, match='support'):
+        client.file_aidetect(b'content', 'draft.docx', **options)
+    assert [c.request.method for c in responses.calls] == ['GET', 'POST', 'GET']
+    for call in list(responses.calls)[::2]:
+        assert not call.request.body and 'Authorization' not in call.request.headers
+
+
+@responses.activate
+def test_file_aidetect_shareable_report_and_false_flags(client):
+    response = {'score': 0.1, 'report': {'id': 'example'}}
+    responses.add(responses.POST, BASE + 'file-aidetect', json=response)
+    options = dict(zero_retention=False, create_report=True, return_usage=False,
+                   strict_version=False)
+    assert client.file_aidetect(b'content', '/private/file.txt', **options) == response
+    assert _upload_parts(responses.calls[0].request) == ('file.txt', b'content', options)
+
+
+@pytest.mark.parametrize('result', [{'version': 'v2'}, {'score': 0.2}])
+@responses.activate
+def test_file_aidetect_rejects_unverified_result(client, result):
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'file-aidetect', json=result)
+    with pytest.raises(ValueError, match='strict_version'):
+        client.file_aidetect(b'content', 'draft.md', version='v1', strict_version=True)
+    assert len(responses.calls) == 2
+
+
+@pytest.mark.parametrize('status,code', [
+    (400, 'aidetect_version_unavailable'), (402, 'payment_required'), (413, 'too_large'),
+    (429, 'rate_limited'), (503, 'unavailable'), (307, None), (308, None),
+])
+@responses.activate
+def test_file_aidetect_does_not_replay_uploads(client, status, code):
+    responses.add(responses.GET, BASE + 'aidetect/models', json={'supports_strict_version': True})
+    responses.add(responses.POST, BASE + 'file-aidetect', status=status, json={'code': code},
+                  headers={'Location': 'https://example.org/redirect', 'Retry-After': '10'})
+    with pytest.raises(SaplingError) as exc:
+        client.file_aidetect(b'content', 'draft.odt', version='v1', strict_version=True)
+    assert exc.value.status_code == status and exc.value.code == code
+    assert [c.request.method for c in responses.calls] == ['GET', 'POST']
+
+
+@responses.activate
+def test_file_aidetect_rejects_missing_or_unsafe_key_without_echoing_it():
+    for key in ('', None, API_KEY + '\r\n', 'invalid ' + API_KEY, API_KEY + '\x00'):
+        with pytest.raises(ValueError, match='API key') as exc:
+            SaplingClient(key).file_aidetect(b'text', 'test.txt', version='v1', strict_version=True)
+        assert API_KEY not in str(exc.value)
+    assert not responses.calls
+
+
+@responses.activate
+def test_file_aidetect_rejects_invalid_input_before_network(client):
+    for content in ('private.txt', bytearray(b'text'), None):
+        with pytest.raises(TypeError, match='bytes'):
+            client.file_aidetect(content, 'draft.txt')
+    for content in (b'', b'a' * (30 * 1024 * 1024 + 1)):
+        with pytest.raises(ValueError):
+            client.file_aidetect(content, 'draft.txt', strict_version=True, version='v1')
+    with pytest.raises(TypeError, match='filename'):
+        client.file_aidetect(b'text', None)
+    for name in ('', '/path/', 'draft', '.txt', 'draft.zip', 'a\r\nb.txt', 'a\x00b.txt'):
+        with pytest.raises(ValueError):
+            client.file_aidetect(b'text', name)
+    for field in ('zero_retention', 'create_report', 'strict_version', 'return_usage'):
+        with pytest.raises(TypeError, match=field):
+            client.file_aidetect(b'text', 'draft.htm', **{field: 'false'})
+    for options in (dict(version='v1'), dict(version='v1', strict_version=False),
+                    dict(strict_version=True), dict(strict_version=True, version=' '),
+                    dict(zero_retention=True, create_report=True)):
+        with pytest.raises(ValueError):
+            client.file_aidetect(b'text', 'draft.html', **options)
+    assert not responses.calls
 
 
 @responses.activate
