@@ -305,6 +305,74 @@ def _cmd_edits(args, out, stdin, spellcheck_only=False):
     return EXIT_OK
 
 
+def _cmd_review(args, out, stdin):
+    client = _make_client(args)
+    text = _read_text(args, stdin=stdin)
+    # Validate all requested checks before making the first metered request.
+    if args.min_score is not None and (not args.rubric or not 1 <= args.min_score <= 5):
+        raise ValueError('--min-score requires --rubric and a score from 1 to 5')
+    if args.ruleset is not None:
+        name = ' '.join(args.ruleset.split())
+        control_chars = any(ord(c) < 32 or ord(c) == 127 for c in name)
+        if not name or len(name.casefold()) > 100 or control_chars:
+            raise ValueError('--ruleset requires a saved ruleset name of 1 to 100 characters')
+    limit = 10000 if args.ruleset else 20000 if args.rubric else 100000
+    if not text.strip() or '\x00' in text or len(text) > limit:
+        raise ValueError(f'review requires 1 to {limit} characters of nonblank text without NUL')
+
+    grammar = client.edits(text, lang=args.lang, include_banned_phrases=True)
+    edits = grammar.get('edits') if isinstance(grammar, dict) else None
+    if not isinstance(edits, list) or any(
+            not isinstance(edit, dict) or 'replacement' not in edit for edit in edits):
+        raise ValueError('invalid edits response')
+    if grammar.get('degraded') or grammar.get('ignored-sentences'):
+        raise ValueError('incomplete edits check, some sentences were skipped or degraded')
+
+    report = {'grammar': grammar, 'failed_checks': []}
+    banned = sum(edit['replacement'] is None for edit in edits)
+    style = sum('style_rule' in edit or edit['replacement'] is None for edit in edits)
+    lines = [f'edits={len(edits)} style_edits={style} banned_phrases={banned}']
+    if args.fail_on_edits and edits:
+        report['failed_checks'].append('edits')
+
+    if args.ruleset:
+        guide = client.styleguide(text, ruleset=args.ruleset)
+        violations = guide.get('violations') if isinstance(guide, dict) else None
+        if not isinstance(violations, list) or guide.get('compliant') is not (violations == []):
+            raise ValueError('invalid styleguide response')
+        report['styleguide'] = guide
+        lines.append(f'ruleset_violations={len(violations)}')
+        style += len(violations)
+    if args.fail_on_style and style:
+        report['failed_checks'].append('style')
+
+    if args.rubric:
+        quality = client.quality(text, rubric=True)
+        rubric = quality.get('rubric') if isinstance(quality, dict) else None
+        # Only the rubric evaluates the whole document. The base score can cover a prefix.
+        overall = rubric.get('overall') if isinstance(rubric, dict) else None
+        dimensions = rubric.get('dimensions') if isinstance(rubric, dict) else None
+        names = ('clarity', 'coherence', 'correctness', 'concision')
+        if not isinstance(dimensions, dict) or any(
+                type(value) is not int or not 1 <= value <= 5
+                for value in [overall] + [dimensions.get(name) for name in names]):
+            raise ValueError('missing or invalid rubric scores')
+        report['quality'] = quality
+        scores = ' '.join(f'{name}={dimensions[name]}' for name in names)
+        lines.append(f'rubric={overall}/5 {scores}')
+        if args.min_score is not None and overall < args.min_score:
+            report['failed_checks'].append('rubric')
+
+    if args.json:
+        _print_json(report, out)
+    else:
+        # Keep passages, suggestions and team rule descriptions out of CI logs.
+        if report['failed_checks']:
+            lines.append('failed_checks=' + ','.join(report['failed_checks']))
+        out.write('\n'.join(lines) + '\n')
+    return EXIT_CHECK_FAILED if report['failed_checks'] else EXIT_OK
+
+
 def _cmd_pii(args, out, stdin):
     client = _make_client(args)
     text = _read_text(args, stdin=stdin)
@@ -499,6 +567,24 @@ def build_parser():
             help='Exit with status 2 when any edits are suggested.',
         )
 
+    review = sub.add_parser(
+        'review', parents=[common], help='Review writing against team style and quality checks.',
+        description='Run one edits request including banned phrases, without applying changes. '
+                    'Extra checks are billed separately. JSON includes passages and suggestions.',
+    )
+    review.add_argument('text', nargs='?', help='Text to check (or "-" to read stdin).')
+    review.add_argument('-f', '--file', help='Path to a UTF-8 text file.')
+    review.add_argument('--lang', help='Language code for the edits check.')
+    review.add_argument('--ruleset', help='Add a billed styleguide check by saved ruleset name.')
+    review.add_argument('--rubric', action='store_true',
+                        help='Add a billed quality rubric check (1-5).')
+    review.add_argument('--min-score', type=int,
+                        help='Exit 2 below this overall score (1-5). Requires --rubric.')
+    review.add_argument('--fail-on-edits', action='store_true',
+                        help='Exit 2 for any edit, including banned phrases.')
+    review.add_argument('--fail-on-style', action='store_true',
+                        help='Exit 2 for a style rule, banned phrase or saved ruleset violation.')
+
     p_pii = sub.add_parser('pii', parents=[common], help='Detect and optionally redact PII.')
     p_pii.add_argument('text', nargs='?', help='Text to scan (or "-" to read stdin).')
     p_pii.add_argument('-f', '--file', help='Path to a UTF-8 text file.')
@@ -566,6 +652,8 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
             return _cmd_edits(args, out, stdin, spellcheck_only=False)
         if args.command == 'spellcheck':
             return _cmd_edits(args, out, stdin, spellcheck_only=True)
+        if args.command == 'review':
+            return _cmd_review(args, out, stdin)
         if args.command == 'pii':
             return _cmd_pii(args, out, stdin)
         if args.command == 'plagiarism':
@@ -583,7 +671,8 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
         raise ValueError(f'unknown command: {args.command}')
     except SaplingError as exc:
         code = f' ({exc.code})' if exc.code else ''
-        err.write(f'Sapling API error HTTP {exc.status_code}{code}: {exc.body}\n')
+        detail = '' if args.command == 'review' else f': {exc.body}'
+        err.write(f'Sapling API error HTTP {exc.status_code}{code}{detail}\n')
         return EXIT_ERROR
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         err.write(f'Error: {exc}\n')

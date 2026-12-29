@@ -6,6 +6,12 @@ from collections.abc import Iterable
 import requests
 
 
+def _styleguide_rules(rules):
+    if not isinstance(rules, Iterable) or isinstance(rules, (str, bytes, dict)):
+        raise TypeError('rules must be a list of rule strings or {name, description} dicts')
+    return list(rules)
+
+
 class SaplingError(Exception):
     '''
     Raised when the Sapling API returns a non-2xx response.
@@ -106,9 +112,9 @@ class SaplingClient:
         except ValueError:
             return None
 
-    def _request(self, url, data):
+    def _request(self, url, data, *, method='POST'):
         '''
-        Issues a POST request to the Sapling API and returns the parsed JSON body.
+        Sends JSON to the Sapling API and returns the parsed JSON body.
 
         :param url: Fully-qualified endpoint URL.
         :type url: str
@@ -117,7 +123,8 @@ class SaplingClient:
         :rtype: dict, list, or None
         :raises SaplingError: If the API responds with a non-2xx status code.
         '''
-        resp = self.session.post(
+        resp = self.session.request(
+            method,
             url,
             json=data,
             timeout=self.timeout,
@@ -125,7 +132,7 @@ class SaplingClient:
         self._report_rate_limit(resp, url)
         return self._parse_response(resp)
 
-    def _get(self, url):
+    def _get(self, url, *, headers=None):
         '''
         Issues a GET request to the Sapling API and returns the parsed JSON body.
 
@@ -136,6 +143,7 @@ class SaplingClient:
         '''
         resp = self.session.get(
             url,
+            headers=headers,
             timeout=self.timeout,
         )
         self._report_rate_limit(resp, url)
@@ -155,6 +163,7 @@ class SaplingClient:
         include_error_categories=None,
         operations=None,
         ignore_edit_types=None,
+        include_banned_phrases=None,
     ):
         '''
         Fetches edits (including for grammar and spelling) for provided text.
@@ -187,6 +196,11 @@ class SaplingClient:
         :param ignore_edit_types: Optional edit categories to exclude from results
             (e.g. ``['grammar']``, ``['punctuation']``, ``['whitespace']``).
         :type ignore_edit_types: list[str]
+        :param include_banned_phrases: Set to True to flag banned phrases and include
+            ``style_rule`` metadata (type and source) on personal and team style edits.
+            Banned phrases have ``replacement=None`` and are left intact by
+            ``auto_apply``. An empty string still means a deletion.
+        :type include_banned_phrases: bool
         :rtype: dict
         :return:
             - edits: List of Edits:
@@ -268,6 +282,8 @@ class SaplingClient:
             data['is_anon_user'] = is_anon_user
         if include_error_categories is not None:
             data['include_error_categories'] = include_error_categories
+        if include_banned_phrases is not None:
+            data['include_banned_phrases'] = include_banned_phrases
         if operations is not None:
             if (not isinstance(operations, Iterable)
                     or isinstance(operations, (str, bytes, dict))):
@@ -1676,14 +1692,52 @@ class SaplingClient:
         else:
             data['text'] = text
         if rules is not None:
-            if (not isinstance(rules, Iterable)
-                    or isinstance(rules, (str, bytes, dict))):
-                raise TypeError('rules must be a list of rule strings or '
-                                '{name, description} dicts')
-            data['rules'] = list(rules)
+            data['rules'] = _styleguide_rules(rules)
         if ruleset is not None:
             data['ruleset'] = ruleset
         return self._request(url, data)
+
+    def styleguide_rulesets(self):
+        '''
+        Lists saved rulesets for this account, shared across the team for team-scoped
+        keys. Requires a private API key.
+
+        :rtype: dict
+        :return: A ``rulesets`` list with names, rules and timestamps.
+        '''
+        return self._get(
+            self.url_endpoint + 'styleguide/rulesets',
+            headers={'Authorization': f'Bearer {self.api_key}'},
+        )
+
+    def save_styleguide_ruleset(self, name, rules):
+        '''
+        Saves a ruleset for use with ``styleguide(text, ruleset=name)``. Replaces all
+        rules under an existing name, including for other callers on a team-scoped
+        key. Requires a private API key.
+
+        :param name: Case-insensitive ruleset name, up to 100 characters.
+        :type name: str
+        :param rules: 1-20 rule names or ``{'name': str, 'description': str}`` dicts.
+        :type rules: list[str | dict]
+        :rtype: dict
+        :return: The saved ``ruleset`` and ``created`` (False on replacement).
+        '''
+        data = {'key': self.api_key, 'name': name, 'rules': _styleguide_rules(rules)}
+        return self._request(self.url_endpoint + 'styleguide/rulesets', data)
+
+    def delete_styleguide_ruleset(self, name):
+        '''
+        Removes a saved ruleset for the account or team. Requires a private API key.
+
+        :param name: Case-insensitive name of the ruleset to delete.
+        :type name: str
+        :rtype: dict
+        :return: The deleted name under ``deleted``.
+        :raises SaplingError: HTTP 404 if the ruleset does not exist.
+        '''
+        data = {'key': self.api_key, 'name': name}
+        return self._request(self.url_endpoint + 'styleguide/rulesets', data, method='DELETE')
 
     def inclusive(
         self,

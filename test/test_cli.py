@@ -1,6 +1,7 @@
 import io
 import json
 
+import pytest
 import responses
 
 from sapling.cli import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK, main
@@ -52,6 +53,106 @@ def test_edits_auto_apply_and_fail_on_edits():
     assert code == EXIT_CHECK_FAILED
     assert out.strip() == "Let's go"
     assert err == ''
+
+
+@pytest.mark.parametrize('edits,flag,expected', [
+    ([], '--fail-on-edits', EXIT_OK),
+    ([{'replacement': ''}], '--fail-on-style', EXIT_OK),
+    ([{'replacement': 'a'}], '--fail-on-edits', EXIT_CHECK_FAILED),
+    ([{'replacement': None}], '--fail-on-style', EXIT_CHECK_FAILED),
+    ([{'replacement': 'iPhone', 'style_rule': {'type': 'capitalization'}}],
+     '--fail-on-style', EXIT_CHECK_FAILED),
+])
+@responses.activate
+def test_review_default_only_checks_edits(edits, flag, expected):
+    responses.add(responses.POST, BASE + 'edits', json={'edits': edits})
+    code, out, err = _run(['review', '--lang', 'en', flag, '--api-key', API_KEY],
+                          stdin_text='Private text')
+    assert code == expected and not err
+    assert len(responses.calls) == 1
+    request = json.loads(responses.calls[0].request.body)
+    assert request['include_banned_phrases'] is True and request['auto_apply'] is False
+    assert request['text'] == 'Private text' and request['lang'] == 'en'
+    assert 'Private text' not in out and 'iPhone' not in out
+    assert f'edits={len(edits)}' in out
+
+
+@pytest.mark.parametrize('minimum,failed', [(4, ['style']), (5, ['style', 'rubric'])])
+@responses.activate
+def test_review_explicit_checks(tmp_path, minimum, failed):
+    file = tmp_path / 'draft.txt'
+    file.write_text('🚲 A draft.', encoding='utf8')
+    grammar = {'edits': []}
+    guide = {'compliant': False, 'violations': [{'text': 'draft', 'start': 4, 'end': 9}]}
+    quality = {'score': 2.1, 'rubric': {'overall': 4, 'dimensions': {
+        'clarity': 5, 'coherence': 4, 'correctness': 4, 'concision': 4,
+    }}}
+    for path, response in [('edits', grammar), ('styleguide', guide), ('quality', quality)]:
+        responses.add(responses.POST, BASE + path, json=response)
+    code, out, err = _run(['review', '--file', str(file), '--ruleset', 'Editorial',
+                           '--fail-on-style', '--rubric', '--min-score', str(minimum),
+                           '--json', '--api-key', API_KEY])
+    assert code == EXIT_CHECK_FAILED and not err
+    assert json.loads(out) == {'grammar': grammar, 'styleguide': guide, 'quality': quality,
+                               'failed_checks': failed}
+    calls = [json.loads(call.request.body) for call in responses.calls]
+    assert len(calls) == 3
+    assert calls[1] == {'key': API_KEY, 'text': '🚲 A draft.', 'ruleset': 'Editorial'}
+    assert calls[2] == {'key': API_KEY, 'text': '🚲 A draft.', 'rubric': True}
+    assert file.read_text(encoding='utf8') == '🚲 A draft.'
+
+
+@pytest.mark.parametrize('args', [
+    ['--min-score', '4'], ['--min-score', '6', '--rubric'], ['--ruleset', '  '],
+    ['--ruleset', 'House style', 'x' * 10001], ['--rubric', 'x' * 20001],
+], ids=['implicit-billing', 'range', 'empty-name', 'style-length', 'rubric-length'])
+@responses.activate
+def test_review_invalid_options_do_not_make_calls(args):
+    code, out, err = _run(['review', '--api-key', API_KEY] + args, stdin_text='Draft.')
+    assert code == EXIT_ERROR and err and not out
+    assert not responses.calls
+
+
+@pytest.mark.parametrize('grammar', [
+    {'edits': [], 'degraded': {'sentences_degraded': 1}},
+    {'edits': [], 'ignored-sentences': [{'sentence': 'Skipped'}]},
+    {'edits': [{}]}, {},
+])
+@responses.activate
+def test_review_refuses_incomplete_checks_before_followup_calls(grammar):
+    responses.add(responses.POST, BASE + 'edits', json=grammar)
+    code, out, err = _run(['review', 'Draft.', '--rubric', '--api-key', API_KEY])
+    assert code == EXIT_ERROR and err and not out
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_review_summary_uses_full_rubric_and_omits_passages():
+    responses.add(responses.POST, BASE + 'edits', json={'edits': []})
+    responses.add(responses.POST, BASE + 'quality', json={
+        'score': 1.5, 'rubric': {'overall': 4, 'summary': 'private passage', 'dimensions': {
+            'clarity': 5, 'coherence': 4, 'correctness': 4, 'concision': 4,
+        }},
+    })
+    code, out, err = _run(['review', 'Draft.', '--rubric', '--min-score', '4',
+                           '--api-key', API_KEY])
+    assert code == EXIT_OK and not err
+    assert 'rubric=4/5 clarity=5 coherence=4 correctness=4 concision=4' in out
+    assert 'private passage' not in out
+
+
+@responses.activate
+def test_review_rejects_missing_rubric_and_hides_service_error_body():
+    responses.add(responses.POST, BASE + 'edits', json={'edits': []})
+    responses.add(responses.POST, BASE + 'quality', json={'score': 5})
+    code, out, err = _run(['review', 'Draft.', '--rubric', '--min-score', '3',
+                           '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and 'rubric' in err
+
+    responses.add(responses.POST, BASE + 'styleguide', status=404,
+                  json={'msg': 'Missing ruleset Private'})
+    code, out, err = _run(['review', 'Draft.', '--ruleset', 'Private', '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and '404' in err and 'Private' not in err
 
 
 @responses.activate
