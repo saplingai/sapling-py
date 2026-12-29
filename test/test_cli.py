@@ -198,6 +198,8 @@ def test_eval_detect_strict_verifies_batches_and_last_single(tmp_path):
     assert code == EXIT_OK and not err
     summary = json.loads(out)
     assert summary['count'] == 3 and summary['strict_version'] and summary['version'] == 'v1'
+    assert summary['requested_version'] == 'v1' and summary['version_fallback'] is False
+    assert 'metrics' not in summary and 'eligible_metrics' not in summary
     assert all(row['language_supported'] is False for row in summary['results'])
     assert [call.request.method for call in responses.calls] == ['GET', 'POST', 'POST']
     assert all(json.loads(call.request.body)['strict_version'] is True
@@ -239,6 +241,7 @@ def test_strict_eval_warnings_and_missing_score(tmp_path):
     code, out, err = _run(args)
     assert code == EXIT_OK and not err
     assert 'verified detector version=v1' in out and 'unsupported language' in out
+    assert 'eligible=0' in out and 'Raw scores include' in out
     code, out, err = _run(args)
     assert code == EXIT_ERROR and not out and 'score' in err
 
@@ -467,7 +470,7 @@ def test_eval_detect_sends_lang_version_and_zero_retention(tmp_path):
         json={'results': [{'score': 0.9}, {'score': 0.1}]},
         status=200,
     )
-    code, _, err = _run([
+    code, out, err = _run([
         'eval-detect', str(jsonl),
         '--lang', 'fr',
         '--model-version', '20261123',
@@ -476,8 +479,165 @@ def test_eval_detect_sends_lang_version_and_zero_retention(tmp_path):
         '--api-key', API_KEY,
     ])
     assert code == EXIT_OK, err
+    assert json.loads(out)['version_fallback'] is None
     body = json.loads(responses.calls[0].request.body)
     assert body['texts'] == ['AI text one', 'Human text one']
     assert body['lang'] == 'fr'
     assert body['version'] == '20261123'
     assert body['zero_retention'] is True
+    assert 'min_words' not in body and 'strict_version' not in body
+
+
+@responses.activate
+def test_eval_dry_run_is_keyless_even_with_strict_version(tmp_path, monkeypatch):
+    dataset = tmp_path / 'private-name.jsonl'
+    dataset.write_text(
+        '\n'.join(json.dumps(row) for row in [
+            {'body': '  private  ', 'source': 'ai'}, {'body': 'é', 'source': 0},
+            {'body': 'abc'}, {'body': None},
+        ]), encoding='utf-8-sig')
+    args = ['eval-detect', str(dataset), '--dry-run', '--strict-version', '--model-version', 'v1',
+            '--batch-size', '2', '--limit', '3', '--text-col', 'body', '--label-col', 'source']
+    monkeypatch.setattr('sapling.cli._make_client', lambda *_: pytest.fail('created a client'))
+    code, out, err = _run(args + ['--json'], env={'SAPLING_API_KEY': None})
+    assert code == EXIT_OK and not err
+    assert json.loads(out) == {
+        'dry_run': True, 'count': 3, 'total_chars': 11, 'batches': 2,
+        'labeled': 2, 'ai': 1, 'human': 1, 'unlabeled': 1,
+    }
+    code, out, err = _run(args, env={'SAPLING_API_KEY': API_KEY})
+    assert code == EXIT_OK and not err and 'no API calls' in out and 'batches=2' in out
+    assert 'private' not in out and not responses.calls
+
+
+@responses.activate
+def test_eval_dry_run_matches_live_csv_batches_at_character_limit(tmp_path):
+    dataset = tmp_path / 'sample.csv'
+    dataset.write_text('text,label\n' + 'a' * 200000 + ',ai\n"b\nc",\nd,human\n',
+                       encoding='utf-8-sig')
+    args = ['eval-detect', str(dataset), '--json', '--api-key', API_KEY]
+    code, out, err = _run(args + ['--dry-run'])
+    assert code == EXIT_OK and not err and not responses.calls
+    plan = json.loads(out)
+    assert plan.pop('dry_run') and plan['total_chars'] == 200004 and plan['batches'] == 2
+    responses.add(responses.POST, BASE + 'aidetect', json={'score': 0.9})
+    responses.add(responses.POST, BASE + 'aidetect', json={'results': [{'score': 0.2}] * 2})
+    code, out, err = _run(args)
+    assert code == EXIT_OK and not err and len(responses.calls) == 2
+    report = json.loads(out)
+    assert all(report[key] == value for key, value in plan.items())
+    assert report['eligible_metrics']['labeled'] == 0
+    assert report['eligible_metrics']['accuracy'] is None
+    assert report['review_counts']['unknown'] == 3
+
+
+@pytest.mark.parametrize('options', [
+    ['--threshold', 'nan'], ['--threshold', 'inf'], ['--threshold', '-0.1'],
+    ['--threshold', '1.1'], ['--batch-size', '0'], ['--batch-size', '11'], ['--limit', '0'],
+    ['--min-words', '0'], ['--min-words', '1001'], ['--strict-version'],
+    ['--label-col', 'typo'], ['--label-col', 'text'], ['--model-version', ' '],
+])
+@responses.activate
+def test_eval_rejects_invalid_options_before_scoring(tmp_path, options):
+    dataset = tmp_path / 'sample.csv'
+    dataset.write_text('text,label\nprivate,human\n', encoding='utf-8')
+    for mode in ([], ['--dry-run']):
+        code, out, err = _run(['eval-detect', str(dataset), '--api-key', API_KEY] + mode + options)
+        assert code == EXIT_ERROR and not out and err and 'private' not in err
+        assert not responses.calls
+
+
+@pytest.mark.parametrize('bad_row', [
+    '{', '[]', '{}', '{"text": "x", "text": "private"}', '{"text": "x", "label": "private"}',
+    *[json.dumps({'text': value}) for value in (
+        None, {}, ['private'], 3, ' ', '\u200b\u2060\ufeff\u00ad', 'x\0', '\ud800', 'x' * 200001,
+    )],
+], ids=lambda val: val[:35])
+@responses.activate
+def test_eval_bad_later_row_stops_before_catalog_or_first_batch(tmp_path, bad_row):
+    dataset = tmp_path / 'private.jsonl'
+    dataset.write_text('{"text":"private"}\n' + bad_row, encoding='utf-8')
+    args = ['eval-detect', str(dataset), '--api-key', API_KEY, '--batch-size', '1',
+            '--strict-version', '--model-version', 'v1']
+    for mode in ([], ['--dry-run']):
+        code, out, err = _run(args + mode)
+        assert code == EXIT_ERROR and not out and '2' in err and 'private' not in err
+        assert not responses.calls
+
+
+@pytest.mark.parametrize('data', [
+    b'', b'text\n\xff', b'text,text\nprivate,private', b'text\n"private',
+    b'text,label\nprivate', b'text\nprivate,ai', b'text\nprivate\n' + b'a' * 200001,
+], ids=lambda val: str(val[:25]))
+@responses.activate
+def test_eval_rejects_invalid_csv(tmp_path, data):
+    dataset = tmp_path / 'private.csv'
+    dataset.write_bytes(data)
+    code, out, err = _run(['eval-detect', str(dataset), '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and err and 'private' not in err and not responses.calls
+
+
+@pytest.mark.parametrize('bad', [
+    None, [], {}, {'results': None}, {'results': [{'score': 1}]}, {'results': [1, 2, 3]},
+    *[{'results': [{'score': 1}, {'score': value}]} for value in (
+        None, 'private', False, -1, 1.1, float('inf'), float('nan'),
+    )],
+])
+@responses.activate
+def test_eval_rejects_partial_report_without_retry(tmp_path, bad):
+    dataset = tmp_path / 'sample.csv'
+    dataset.write_text('text,label\n' + 'private,ai\n' * 6, encoding='utf-8')
+    responses.add(responses.POST, BASE + 'aidetect', json={'results': [{'score': 1}] * 2})
+    responses.add(responses.POST, BASE + 'aidetect', body=json.dumps(bad))
+    code, out, err = _run(['eval-detect', str(dataset), '--batch-size', '2', '--json',
+                           '--api-key', API_KEY])
+    assert code == EXIT_ERROR and not out and err and 'private' not in err
+    assert len(responses.calls) == 2
+
+
+@responses.activate
+def test_eval_separates_raw_and_eligible_metrics_and_reports_fallback(tmp_path):
+    dataset = tmp_path / 'sample.csv'
+    labels = ['human', 'ai', 'human', 'human', 'ai', 'ai', 'ai', '']
+    dataset.write_text('text,label\n' + ''.join('private,' + s + '\n' for s in labels),
+                       encoding='utf-8')
+    result = {'score': 0.5, 'verdict': 'mixed', 'version': 'ml20261222',
+              'low_confidence': False, 'language_supported': True, 'language': {'code': 'es'}}
+    results = [
+        dict(result, score=0.1), result,
+        dict(result, verdict='insufficient_text', low_confidence=True, language_supported=False),
+        dict(result, language_supported=False, low_confidence=True),
+        dict(result, low_confidence=True, low_confidence_reasons=['private'], score=0.2),
+        dict(result, verdict='private', version='private', score=0.1),
+        dict(result, language=None, score=0.3), result,
+    ]
+    responses.add(responses.POST, BASE + 'aidetect',
+                  json={'results': results, 'warning': 'private'})
+    code, out, err = _run(['eval-detect', str(dataset), '--json', '--model-version', '20261009',
+                           '--min-words', '100', '--api-key', API_KEY])
+    assert code == EXIT_OK and not err and 'private' not in out and len(responses.calls) == 1
+    assert json.loads(responses.calls[0].request.body)['min_words'] == 100
+    report = json.loads(out)
+    assert report['metrics']['labeled'] == 7 and report['metrics']['accuracy'] == 0.2857
+    assert report['eligible_metrics']['labeled'] == 2
+    assert report['eligible_metrics']['accuracy'] == 1 and report['eligible_metrics']['fpr'] == 0
+    assert report['review_counts'] == {
+        'eligible': 3, 'insufficient_text': 1, 'unsupported_language': 1,
+        'low_confidence': 1, 'unknown': 2,
+    }
+    assert report['min_words'] == 100 and report['requested_version'] == '20261009'
+    assert report['version_fallback'] is True and report['results'][0]['version'] == 'ml20261222'
+    assert report['results'][5]['version'] is None and report['results'][5]['verdict'] is None
+
+
+@responses.activate
+def test_eval_omits_error_bodies_and_arbitrary_codes(tmp_path):
+    dataset = tmp_path / 'sample.csv'
+    dataset.write_text('text\nprivate\n', encoding='utf-8')
+    for error in ('aidetect_version_unavailable', 'private'):
+        responses.add(responses.POST, BASE + 'aidetect', status=400,
+                      json={'code': error, 'msg': 'private'})
+        code, out, err = _run(['eval-detect', str(dataset), '--api-key', API_KEY])
+        assert code == EXIT_ERROR and not out and 'HTTP 400' in err and 'private' not in err
+        if error != 'private':
+            assert error in err

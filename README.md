@@ -192,7 +192,7 @@ export SAPLING_API_KEY='<YOUR_API_KEY>'
 
 sapling edits "Lets get started!" --auto-apply
 sapling detect --file essay.txt --fail-above 0.8
-sapling eval-detect dataset.jsonl --threshold 0.5 --json
+sapling eval-detect dataset.jsonl --dry-run --json
 sapling pii "Email jane@example.com" --redact --fail-on-pii
 sapling chunk --file long-doc.txt --max-length 500
 sapling models   # no API key required
@@ -201,7 +201,33 @@ sapling models   # no API key required
 Flags like `--fail-above`, `--fail-on-pii`, `--fail-on-edits`, and `--fail-on-plagiarism`
 exit with status `2` when triggered, making the CLI easy to wire into CI checks.
 
+### Validate a detector dataset offline
+
+Run `sapling eval-detect dataset.jsonl --dry-run --json` before a paid evaluation.
+No API key or network is needed, even with a strict version. Use one JSON object
+per line or a UTF-8 `.csv` file with a header. Supply nonblank `text` and an
+optional `label` (`ai`, `human`, or blank for unlabeled). To change the column
+names, use `--text-col` and `--label-col`. Select a smaller run with `--limit`.
+
+```json
+{
+  "dry_run": true, "count": 3, "labeled": 2, "ai": 1, "human": 1,
+  "unlabeled": 1, "total_chars": 840, "batches": 1
+}
+```
+
+The plan counts trimmed input characters and planned scoring requests without
+printing the dataset path or text. Each request fits at most 200,000 characters
+and `--batch-size` items (1–10, default 10). Both modes validate all selected
+rows and the threshold (0–1, default 0.5) before any API calls. Invalid data
+exits 1. A dry run does not check model availability or estimate charges.
+
 ### Reproduce a detector evaluation
+
+Omitting `--dry-run` sends your text for [paid scoring](https://sapling.ai/docs/api/pricing/).
+Use `--min-words` (1–1000) to request abstention on short or list-like text.
+Abstentions are still billed. A failed or incomplete batch stops the run
+without a partial report or an automatic retry. Completed requests can still incur charges.
 
 Run `sapling models --json` and look for `supports_strict_version: true`. Choose a
 `pinnable` model appropriate for your data and record its exact version alongside
@@ -224,6 +250,23 @@ a charge. The CLI exits 1 without a partial evaluation on these errors.
 A pin overrides automatic language routing. Check `language_supported` on each
 result. A value of `false` means the pin is unsuitable for the detected language.
 Omit strict mode to keep normal routing and fallback behavior.
+
+### Read the evaluation report
+
+In live JSON, `metrics` uses all labeled scores at or above the threshold as
+positive predictions, including abstentions. `eligible_metrics` applies the same
+threshold only to labeled rows with a recognized verdict, a detected and supported
+language, and `low_confidence: false`. Each block gives its denominator in
+`labeled`. Undefined rates are null. Both blocks are omitted without labels.
+
+`review_counts` counts every row, including unlabeled ones, once. The first
+applicable status wins, starting with `insufficient_text`, `unsupported_language`,
+`low_confidence`, `unknown` (missing or invalid metadata), then `eligible`.
+Each row includes `review_status` and the served `version` when recognized.
+For a `requested_version`, `version_fallback` is true if a different version
+was observed, false if every version matched, and null if unverifiable. The
+report includes the dataset path and per-row scores and labels. It omits input
+text and raw API messages.
 
 ### Review writing in CI
 

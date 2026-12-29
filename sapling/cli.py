@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 import time
 
@@ -120,7 +121,9 @@ def _parse_bool_label(raw):
         if raw in (0, 1):
             return bool(raw)
         return None
-    val = str(raw).strip().lower()
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
     if val in ('ai', 'generated', 'machine', '1', 'true', 'yes'):
         return True
     if val in ('human', 'real', '0', 'false', 'no'):
@@ -128,52 +131,88 @@ def _parse_bool_label(raw):
     return None
 
 
+# A batch has the same combined character limit as a single text.
+AIDETECT_MAX_REQUEST_CHARS = 200000
+_EVAL_STATUSES = ('eligible', 'insufficient_text', 'unsupported_language',
+                  'low_confidence', 'unknown')
+
+
+def _unique_keys(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return record
+
+
+def _eval_records(handle, is_csv):
+    if is_csv:
+        reader = csv.DictReader(handle, strict=True)
+        headers = reader.fieldnames or []
+        if len(headers) != len(set(headers)):
+            raise ValueError('duplicate CSV column name')
+        for index, record in enumerate(reader):
+            if None in record or None in record.values():
+                raise ValueError(f'row {index + 1}: wrong number of CSV fields')
+            yield index, record
+        return
+
+    for index, line in enumerate(handle):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line, object_pairs_hook=_unique_keys)
+        except (ValueError, RecursionError):
+            raise ValueError(f'line {index + 1}: invalid JSON') from None
+        if not isinstance(record, dict):
+            raise ValueError(f'line {index + 1}: expected JSON object')
+        yield index, record
+
+
 def _load_eval_rows(path, text_col, label_col, limit):
     rows = []
-    lower = path.lower()
-    with open(path, 'r', encoding='utf-8') as handle:
-        if lower.endswith('.csv'):
-            reader = csv.DictReader(handle)
-            for idx, row in enumerate(reader):
+    is_csv = path.lower().endswith('.csv')
+    has_label_col = False
+    # Python's default CSV field limit can be lower than the detector's.
+    previous_limit = csv.field_size_limit()
+    if is_csv:
+        csv.field_size_limit(max(previous_limit, AIDETECT_MAX_REQUEST_CHARS))
+    try:
+        with open(path, 'r', encoding='utf-8-sig', newline='') as handle:
+            for index, record in _eval_records(handle, is_csv):
+                text = record.get(text_col)
+                if not isinstance(text, str) or not re.search(
+                        r'[^\s\u200b\u2060\ufeff\u00ad]', text):
+                    raise ValueError(f'row {index + 1}: expected nonblank text')
+                text = text.strip()
+                if len(text) > AIDETECT_MAX_REQUEST_CHARS:
+                    raise ValueError(f'row {index + 1}: text exceeds 200,000 characters')
+                if re.search(r'[\x00\ud800-\udfff]', text):
+                    raise ValueError(f'row {index + 1}: invalid text character')
+                has_label_col = has_label_col or label_col in record
+                raw_label = record.get(label_col or 'label')
+                label = _parse_bool_label(raw_label)
+                if label is None and raw_label is not None and not (
+                        isinstance(raw_label, str) and not raw_label.strip()):
+                    raise ValueError(f'row {index + 1}: unrecognized label, use ai or human')
+                rows.append({'index': index, 'text': text, 'label': label})
                 if limit is not None and len(rows) >= limit:
                     break
-                text = (row.get(text_col) or '').strip()
-                if not text:
-                    continue
-                rows.append({
-                    'index': idx,
-                    'text': text,
-                    'label': _parse_bool_label(row.get(label_col)),
-                })
-        else:
-            for idx, line in enumerate(handle):
-                if limit is not None and len(rows) >= limit:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if not isinstance(obj, dict):
-                    raise ValueError(f'line {idx + 1}: expected JSON object')
-                text = str(obj.get(text_col) or '').strip()
-                if not text:
-                    continue
-                rows.append({
-                    'index': idx,
-                    'text': text,
-                    'label': _parse_bool_label(obj.get(label_col)),
-                })
+    except csv.Error:
+        raise ValueError('invalid CSV or field over the 200,000 character limit') from None
+    except (OSError, UnicodeError):
+        raise ValueError('could not read dataset as UTF-8') from None
+    finally:
+        if is_csv:
+            csv.field_size_limit(previous_limit)
+    if not rows:
+        raise ValueError('no non-empty rows found in dataset')
+    if label_col is not None and not has_label_col:
+        raise ValueError('no selected row contains the requested --label-col')
     return rows
 
 
-# The AI detector accepts at most this many characters per request, summed over
-# a batch's texts.
-AIDETECT_MAX_REQUEST_CHARS = 200000
-
-
 def _eval_batches(rows, batch_size, max_chars=AIDETECT_MAX_REQUEST_CHARS):
-    '''Split rows into consecutive batches of at most batch_size rows whose texts
-    total at most max_chars. A row longer than max_chars goes alone.'''
+    '''Pack prevalidated rows in order, respecting both API limits.'''
     batch = []
     chars = 0
     for row in rows:
@@ -188,84 +227,155 @@ def _eval_batches(rows, batch_size, max_chars=AIDETECT_MAX_REQUEST_CHARS):
         yield batch
 
 
+def _eval_plan(args):
+    if not 0 <= args.threshold <= 1:
+        raise ValueError('--threshold must be between 0 and 1')
+    if not 1 <= args.batch_size <= 10:
+        raise ValueError('--batch-size must be between 1 and 10')
+    if args.limit is not None and args.limit < 1:
+        raise ValueError('--limit must be positive')
+    if args.min_words is not None and not 1 <= args.min_words <= 1000:
+        raise ValueError('--min-words must be between 1 and 1000')
+    if args.strict_version and not args.model_version:
+        raise ValueError('--strict-version requires --model-version')
+    if args.model_version is not None and not re.fullmatch(
+            r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,15}', args.model_version):
+        raise ValueError('invalid --model-version')
+    if not args.text_col or args.label_col == '' or args.text_col == (args.label_col or 'label'):
+        raise ValueError('use distinct, nonempty --text-col and --label-col names')
+    rows = _load_eval_rows(args.dataset, args.text_col, args.label_col, args.limit)
+    batches = list(_eval_batches(rows, args.batch_size))
+    ai = sum(item['label'] is True for item in rows)
+    human = sum(item['label'] is False for item in rows)
+    return batches, {
+        'count': len(rows), 'labeled': ai + human, 'ai': ai, 'human': human,
+        'unlabeled': len(rows) - ai - human, 'total_chars': sum(len(r['text']) for r in rows),
+        'batches': len(batches),
+    }
+
+
+def _eval_status(result):
+    '''Count each row once. Unknown metadata never implies a reliable prediction.'''
+    verdict = result.get('verdict')
+    if verdict == 'insufficient_text':
+        return 'insufficient_text'
+    if result.get('language_supported') is False:
+        return 'unsupported_language'
+    if result.get('low_confidence') is True:
+        return 'low_confidence'
+    language = result.get('language')
+    code = language.get('code') if isinstance(language, dict) else None
+    if (not isinstance(code, str) or not code.strip()
+            or result.get('language_supported') is not True
+            or result.get('low_confidence') is not False
+            or verdict not in ('human', 'mixed', 'ai')):
+        return 'unknown'
+    return 'eligible'
+
+
+def _eval_result(item, result, args):
+    score = result.get('score') if isinstance(result, dict) else None
+    if (not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 1):
+        raise ValueError('missing or invalid detector score in evaluation')
+    # Keep free-form response fields (including deprecation warnings) out of CI logs.
+    verdict = result.get('verdict')
+    version = result.get('version')
+    if version != args.model_version and not (
+            isinstance(version, str) and re.fullmatch(r'(?:ml)?[0-9]{8}|v[0-9]{1,15}', version)):
+        version = None
+    row = {
+        'index': item['index'], 'chars': len(item['text']), 'label': item['label'],
+        'score': score, 'predicted_ai': score >= args.threshold,
+        'verdict': verdict if verdict in ('human', 'mixed', 'ai', 'insufficient_text') else None,
+        'version': version, 'review_status': _eval_status(result),
+    }
+    for field in ('language_supported', 'low_confidence'):
+        if isinstance(result.get(field), bool):
+            row[field] = result[field]
+    return row
+
+
+def _eval_metrics(labeled):
+    tp = sum(1 for r in labeled if r['label'] and r['predicted_ai'])
+    fp = sum(1 for r in labeled if not r['label'] and r['predicted_ai'])
+    tn = sum(1 for r in labeled if not r['label'] and not r['predicted_ai'])
+    fn = sum(1 for r in labeled if r['label'] and not r['predicted_ai'])
+    total = len(labeled)
+    return {
+        'labeled': total, 'tp': tp, 'fp': fp, 'tn': tn, 'fn': fn,
+        'accuracy': round((tp + tn) / total, 4) if total else None,
+        'precision': round(tp / (tp + fp), 4) if (tp + fp) else None,
+        'recall': round(tp / (tp + fn), 4) if (tp + fn) else None,
+        'fpr': round(fp / (fp + tn), 4) if (fp + tn) else None,
+    }
+
+
 def _cmd_eval_detect(args, out, stdin):
     del stdin
-    client = _make_client(args)
-    rows = _load_eval_rows(args.dataset, args.text_col, args.label_col, args.limit)
-    if not rows:
-        raise ValueError(f'no non-empty rows found in {args.dataset}')
-
-    batch_size = max(1, min(args.batch_size, 10))
-    scored = []
-    latencies_ms = []
-
-    for chunk in _eval_batches(rows, batch_size):
-        texts = [item['text'] for item in chunk]
-        kwargs = {'sent_scores': False}
-        if args.lang:
-            kwargs['lang'] = args.lang
-        if args.model_version:
-            kwargs['version'] = args.model_version
-        if args.strict_version:
-            kwargs['strict_version'] = True
-        if args.zero_retention:
-            kwargs['zero_retention'] = True
-
-        t0 = time.monotonic()
-        if len(texts) == 1:
-            resp = client.aidetect(texts[0], **kwargs)
-            results = [resp]
+    # Validate every selected row before creating a client or starting a metered run.
+    batches, plan = _eval_plan(args)
+    if args.dry_run:
+        if args.json:
+            _print_json(dict(plan, dry_run=True), out)
         else:
-            resp = client.aidetect(texts, **kwargs)
-            results = resp.get('results') if isinstance(resp, dict) else []
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        per_item_ms = elapsed_ms / max(1, len(chunk))
+            out.write('Dry run (no API calls): ' +
+                      ' '.join(f'{key}={value}' for key, value in plan.items()) + '\n')
+        return EXIT_OK
 
-        for item, res in zip(chunk, results):
-            score = res.get('score') if isinstance(res, dict) else None
-            if args.strict_version and (type(score) not in (int, float) or not 0 <= score <= 1):
-                raise ValueError('missing or invalid detector score in strict evaluation')
-            latencies_ms.append(per_item_ms)
-            scored.append({
-                'index': item['index'],
-                'chars': len(item['text']),
-                'label': item['label'],
-                'score': score,
-                'predicted_ai': (isinstance(score, (int, float)) and score >= args.threshold),
-                'verdict': res.get('verdict') if isinstance(res, dict) else None,
-            })
-            if args.strict_version and 'language_supported' in res:
-                scored[-1]['language_supported'] = res['language_supported']
+    client = _make_client(args)
+    kwargs = {'sent_scores': False}
+    if args.lang:
+        kwargs['lang'] = args.lang
+    if args.model_version:
+        kwargs['version'] = args.model_version
+    if args.strict_version:
+        kwargs['strict_version'] = True
+    if args.zero_retention:
+        kwargs['zero_retention'] = True
+    if args.min_words is not None:
+        kwargs['min_words'] = args.min_words
 
-    summary = {
-        'dataset': args.dataset,
-        'count': len(scored),
-        'threshold': args.threshold,
-        'avg_latency_ms': round(sum(latencies_ms) / max(1, len(latencies_ms)), 1),
-        'total_chars': sum(r['chars'] for r in scored),
-    }
+    scored = []
+    elapsed = 0.0
+    fallback = False
+    for chunk in batches:
+        texts = [item['text'] for item in chunk]
+        start = time.monotonic()
+        response = client.aidetect(texts[0] if len(texts) == 1 else texts, **kwargs)
+        elapsed += time.monotonic() - start
+        if not isinstance(response, dict):
+            raise ValueError('invalid detector response')
+        results = [response] if len(texts) == 1 else response.get('results')
+        if not isinstance(results, list) or len(results) != len(chunk):
+            raise ValueError('incomplete detector batch')
+        for item, result in zip(chunk, results):
+            row = _eval_result(item, result, args)
+            if args.model_version and row['version'] and row['version'] != args.model_version:
+                fallback = True
+            scored.append(row)
+
+    summary = dict(plan, dataset=args.dataset, threshold=args.threshold,
+                   avg_latency_ms=round(elapsed * 1000 / len(scored), 1))
+    if args.model_version:
+        summary['requested_version'] = args.model_version
+        verified = all(r['version'] == args.model_version for r in scored)
+        summary['version_fallback'] = fallback if fallback or verified else None
     if args.strict_version:
         # The client has checked every result against this exact version.
         summary.update(strict_version=True, version=args.model_version)
+    if args.min_words is not None:
+        summary['min_words'] = args.min_words
 
-    labeled = [r for r in scored if r['label'] is not None and isinstance(r['score'], (int, float))]
+    counts = {status: 0 for status in _EVAL_STATUSES}
+    for row in scored:
+        counts[row['review_status']] += 1
+    summary['review_counts'] = counts
+    labeled = [r for r in scored if r['label'] is not None]
     if labeled:
-        tp = sum(1 for r in labeled if r['label'] and r['predicted_ai'])
-        fp = sum(1 for r in labeled if not r['label'] and r['predicted_ai'])
-        tn = sum(1 for r in labeled if not r['label'] and not r['predicted_ai'])
-        fn = sum(1 for r in labeled if r['label'] and not r['predicted_ai'])
-        total = len(labeled)
-        summary['metrics'] = {
-            'labeled': total,
-            'tp': tp,
-            'fp': fp,
-            'tn': tn,
-            'fn': fn,
-            'accuracy': round((tp + tn) / total, 4) if total else None,
-            'precision': round(tp / (tp + fp), 4) if (tp + fp) else None,
-            'recall': round(tp / (tp + fn), 4) if (tp + fn) else None,
-            'fpr': round(fp / (fp + tn), 4) if (fp + tn) else None,
-        }
+        # Keep the original raw benchmark separate from the eligible subset.
+        summary['metrics'] = _eval_metrics(labeled)
+        summary['eligible_metrics'] = _eval_metrics(
+            [r for r in labeled if r['review_status'] == 'eligible'])
     summary['results'] = scored
 
     if args.json:
@@ -277,16 +387,24 @@ def _cmd_eval_detect(args, out, stdin):
         )
         if args.strict_version:
             out.write(f'verified detector version={args.model_version}\n')
-            unsupported = sum(row.get('language_supported') is False for row in scored)
-            if unsupported:
-                out.write(f'warning: rows with unsupported language={unsupported}\n')
-        metrics = summary.get('metrics')
-        if metrics:
-            out.write(
-                f"accuracy={metrics['accuracy']} precision={metrics['precision']} "
-                f"recall={metrics['recall']} fpr={metrics['fpr']} "
-                f"(tp={metrics['tp']} fp={metrics['fp']} tn={metrics['tn']} fn={metrics['fn']})\n"
-            )
+        if fallback:
+            out.write('warning: requested detector version changed, check results before use\n')
+        elif args.model_version and summary['version_fallback'] is None:
+            out.write('warning: could not verify the served detector version\n')
+        if counts['unsupported_language']:
+            out.write(f"warning: rows with unsupported language={counts['unsupported_language']}\n")
+        out.write(' '.join(f'{key}={value}' for key, value in counts.items()) + '\n')
+        if counts['eligible'] < len(scored):
+            out.write('Raw scores include rows outside the eligible subset.\n')
+        if labeled:
+            for key in ('metrics', 'eligible_metrics'):
+                metrics = summary[key]
+                out.write(
+                    f"{key} labeled={metrics['labeled']} accuracy={metrics['accuracy']} "
+                    f"precision={metrics['precision']} recall={metrics['recall']} "
+                    f"fpr={metrics['fpr']} (tp={metrics['tp']} fp={metrics['fp']} "
+                    f"tn={metrics['tn']} fn={metrics['fn']})\n"
+                )
         else:
             flagged = sum(1 for r in scored if r['predicted_ai'])
             out.write(f'flagged_ai={flagged}/{len(scored)} (no ground-truth labels found)\n')
@@ -558,11 +676,16 @@ def build_parser():
     p_eval = sub.add_parser(
         'eval-detect',
         parents=[common],
-        help='Evaluate AI detection over a JSONL or CSV file (with optional labels).',
+        help='Validate a dataset offline or run a paid JSONL or CSV detector evaluation.',
+        description='Scoring uses paid API access. Use --dry-run to check the dataset offline.',
     )
     p_eval.add_argument('dataset', help='Path to a .jsonl or .csv file.')
+    p_eval.add_argument('--dry-run', action='store_true',
+                        help='Validate locally and count scoring batches. No key or API calls.')
+    p_eval.add_argument('--min-words', type=int,
+                        help='Abstain on short or list-like text (1-1000). Still billed.')
     p_eval.add_argument('--text-col', default='text', help='Column/key containing document text.')
-    p_eval.add_argument('--label-col', default='label', help='Optional column/key with ai/human label.')
+    p_eval.add_argument('--label-col', help='Column/key with ai/human labels (default: label).')
     p_eval.add_argument('--threshold', type=float, default=0.5, help='Score cut-off for AI label.')
     p_eval.add_argument('--batch-size', type=int, default=10, help='Batch size per request (1-10).')
     p_eval.add_argument('--limit', type=int, help='Evaluate at most N rows.')
@@ -693,12 +816,20 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
             return _cmd_models(args, out, stdin)
         raise ValueError(f'unknown command: {args.command}')
     except SaplingError as exc:
-        code = f' ({exc.code})' if exc.code else ''
-        detail = '' if args.command == 'review' else f': {exc.body}'
+        error_code = exc.code
+        if args.command == 'eval-detect' and error_code not in (
+                'aidetect_version_unavailable', 'invalid_request', 'invalid_api_key',
+                'payment_required', 'rate_limited'):
+            error_code = None
+        code = f' ({error_code})' if error_code else ''
+        detail = '' if args.command in ('review', 'eval-detect') else f': {exc.body}'
         err.write(f'Sapling API error HTTP {exc.status_code}{code}{detail}\n')
         return EXIT_ERROR
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        err.write(f'Error: {exc}\n')
+        if args.command == 'eval-detect' and isinstance(exc, OSError):
+            err.write('Error: could not complete detector evaluation\n')
+        else:
+            err.write(f'Error: {exc}\n')
         return EXIT_ERROR
 
 
