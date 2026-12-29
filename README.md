@@ -1,25 +1,11 @@
 # Sapling Python Client
 
-Python SDK wrapper for the [Sapling.ai API](https://sapling.ai/docs).
+Use the [Sapling API](https://sapling.ai/docs/) from Python or the command line.
+[Try the detector tools without a key](#quickstart).
 
-Try out a [grammar check demo](https://sapling.ai/grammar-check) or an [AI detection demo](https://sapling.ai/ai-content-detector). The [SDK demo](https://sapling.ai/sdk-textarea-demo) shows both running live in a textarea through Sapling's browser SDK.
-Compare against grammar checking tools and APIs like Grammarly (Grammerly), LanguageTool, ProWritingAid and Ginger.
-
-## Overview
-
-Sapling is a toolkit for helping developers build language model-powered applications.
-The API provides spelling and grammar checking, autocomplete, tone detection, rephrasing, AI detection
-(text and URL), plagiarism and source matching, zero-shot text classification, structured data extraction,
-named entity recognition, style guide and inclusive language checking, translation, PII detection
-and redaction, content safety scoring, plain-language simplification, SEO analysis, text chunking, and more.
-
-Key Features:
-- **60% More Corrections**: Outperforms [competing solutions](https://sapling.ai/comparison/api#sapling) at similar accuracy levels using state-of-the-art generative AI models.
-- **Real-Time Performance**: Experience the same low-latency corrections as Sapling's native integrations.
-- **Comprehensive Error Detection**: Identifies over 20 error types including prepositions, noun forms, verb tense, with both high-level and fine-grained error information.
-- **Domain-Specific Models**: Get corrections optimized for your content type, from academic writing, to doctors notes, to user-generated reviews.
-- **Enterprise-Grade Security**: Features include no data retention policies, [self-hosted/on-premises](https://sapling.ai/onprem) deployment options, and enterprise-grade [security policies and procedures](https://sapling.ai/security).
-- **Rich Text Editor Integration**: Supports TinyMCE, CKEditor, QuillJS, Trix, ProseMirror, WordPress, Draft.js, Froala, Lexical and more. For web-based editors, consider using our [JavaScript SDK](https://sapling.ai/docs/sdk/JavaScript/quickstart) for display UI components.
+**The free API trial includes Edits but excludes AI Detector and Plagiarism.**
+Both require [paid API access](https://sapling.ai/docs/api/pricing/) even for
+testing. You can still list detector models and validate a dataset without a key.
 
 ## Installation
 
@@ -42,19 +28,70 @@ documentation for the HTTP API is available at [Sapling.ai](https://sapling.ai/d
 
 ## Quickstart
 
-- Register for an account at [Sapling.ai](https://sapling.ai).
-- After registering and signing in, generate a development API key in your [dashboard](https://sapling.ai/api_settings).
-- Install the Python client by following the installation steps above.
+### Try AI detector tools without a key
+
+`sapling models --json` reads the public model catalog over the network.
+It sends no API key or document. The second example checks a dataset
+entirely offline. Run these commands in an empty directory.
+
+```sh
+sapling models --json
+printf '%s\n' '{"text":"A sample sentence."}' > example.jsonl
+sapling eval-detect example.jsonl --dry-run --json
+```
+
+The dry run reports one row and one planned batch. Neither command scores
+the sample or incurs a charge.
+
+### Use a private key on your server
+
+[Register](https://sapling.ai/user/register) and create a private key in
+[API settings](https://sapling.ai/api_settings) if you need one. Set
+`SAPLING_API_KEY` through your server's secret manager. For a Bash session,
+read it without displaying the key or saving it in shell history.
+
+```bash
+read -rsp "Private API key: " SAPLING_API_KEY && export SAPLING_API_KEY
+```
+
+### Check a document with paid API access
+
+The hosted free trial excludes AI Detector and Plagiarism, even for testing.
+To use AI Detector,
+[add prepaid credits](https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing)
+or [subscribe](https://sapling.ai/api-checkout). If you already
+have a valid, unexpired key for that account, keep using it.
+
+The next command sends one UTF-8 document for [paid scoring](https://sapling.ai/docs/api/pricing/).
+With `--zero-retention`, repeat checks can incur another charge.
+
+```sh
+sapling detect --file draft.txt --zero-retention
+```
+
+Use results to guide human review. A score cannot establish authorship.
+Keep `detect --json` output private because it can include the original text.
+
+If `detect` or `eval-detect` exits 1 with HTTP 402, check the code before retrying.
+`payment_required` means the hosted trial excludes this request.
+For `monthly_billing_limit` or `credits_depleted`, review the limit or balance in
+[Billing](https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing).
+A key past its selected
+[expiration date](https://sapling.ai/docs/api/api-access/#key-expiration)
+returns HTTP 401 and needs replacement.
+
+### Try Edits on the free trial
 
 ```python
+import os
+
 from sapling import SaplingClient
 
-API_KEY = '<YOUR_API_KEY>'
-client = SaplingClient(api_key=API_KEY)
+client = SaplingClient(api_key=os.environ['SAPLING_API_KEY'])
 edits = client.edits('Lets get started!', session_id='test_session')['edits']
 ```
 
-The result should be an array of edits of this form:
+A suggested correction looks like this.
 
 ```json
 [{
@@ -68,8 +105,6 @@ The result should be an array of edits of this form:
   "general_error_type": "Other"
 }]
 ```
-
-Get a production key by following [this documentation](https://sapling.ai/docs/api/api-access).
 
 ### Review team terminology
 
@@ -120,7 +155,7 @@ print(usage['total_characters'], usage['by_endpoint'])
 def report(sample):
     print(sample['endpoint'], sample['used'], sample['remaining'], sample['reset_seconds'])
 
-client = SaplingClient(api_key=API_KEY, on_rate_limit=report)
+client = SaplingClient(api_key=os.environ['SAPLING_API_KEY'], on_rate_limit=report)
 client.statistics('How are you?')
 ```
 
@@ -182,20 +217,17 @@ report = client.plagiarism(
 `SaplingError.code` exposes the API's machine-readable error code when present.
 It is `None` for responses without a string code. `SaplingError.status_code` and
 `SaplingError.body` still contain the HTTP status and raw response body.
+Log the status and a known code only. The exception and its body can contain private input.
 
 ## Command-line interface
 
-Installing `sapling-py` also installs the `sapling` CLI (or run `python -m sapling`):
+Installing `sapling-py` installs the `sapling` command, also available as
+`python -m sapling`. These examples use `SAPLING_API_KEY` and send text to the API.
 
 ```sh
-export SAPLING_API_KEY='<YOUR_API_KEY>'
-
 sapling edits "Lets get started!" --auto-apply
-sapling detect --file essay.txt --fail-above 0.8
-sapling eval-detect dataset.jsonl --dry-run --json
 sapling pii "Email jane@example.com" --redact --fail-on-pii
 sapling chunk --file long-doc.txt --max-length 500
-sapling models   # no API key required
 ```
 
 Flags like `--fail-above`, `--fail-on-pii`, `--fail-on-edits`, and `--fail-on-plagiarism`
@@ -294,6 +326,25 @@ under `grammar`, optional `styleguide` and `quality`, and a `failed_checks` list
 The JSON may contain source text and suggested rewrites. Keep it out of shared logs.
 A completed review exits 0 on success or 2 when a check fails. Incomplete checks
 and API errors exit 1. Earlier successful calls can still be billed when a later check fails.
+
+## Overview
+
+Try out a [grammar check demo](https://sapling.ai/grammar-check) or an [AI detection demo](https://sapling.ai/ai-content-detector). The [SDK demo](https://sapling.ai/sdk-textarea-demo) shows both running live in a textarea through Sapling's browser SDK.
+Compare against grammar checking tools and APIs like Grammarly (Grammerly), LanguageTool, ProWritingAid and Ginger.
+
+Sapling is a toolkit for helping developers build language model-powered applications.
+The API provides spelling and grammar checking, autocomplete, tone detection, rephrasing, AI detection
+(text and URL), plagiarism and source matching, zero-shot text classification, structured data extraction,
+named entity recognition, style guide and inclusive language checking, translation, PII detection
+and redaction, content safety scoring, plain-language simplification, SEO analysis, text chunking, and more.
+
+Key Features:
+- **60% More Corrections**: Outperforms [competing solutions](https://sapling.ai/comparison/api#sapling) at similar accuracy levels using state-of-the-art generative AI models.
+- **Real-Time Performance**: Experience the same low-latency corrections as Sapling's native integrations.
+- **Comprehensive Error Detection**: Identifies over 20 error types including prepositions, noun forms, verb tense, with both high-level and fine-grained error information.
+- **Domain-Specific Models**: Get corrections optimized for your content type, from academic writing, to doctors notes, to user-generated reviews.
+- **Enterprise-Grade Security**: Features include no data retention policies, [self-hosted/on-premises](https://sapling.ai/onprem) deployment options, and enterprise-grade [security policies and procedures](https://sapling.ai/security).
+- **Rich Text Editor Integration**: Supports TinyMCE, CKEditor, QuillJS, Trix, ProseMirror, WordPress, Draft.js, Froala, Lexical and more. For web-based editors, consider using our [JavaScript SDK](https://sapling.ai/docs/sdk/JavaScript/quickstart) for display UI components.
 
 ## License
 

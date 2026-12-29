@@ -1,5 +1,8 @@
 # Usage
 
+**The free API trial includes Edits but excludes AI Detector and Plagiarism.**
+Both require [paid API access](https://sapling.ai/docs/api/pricing/) even for
+testing. You can still list detector models and validate a dataset without a key.
 
 (installation)=
 Installation
@@ -22,20 +25,70 @@ uv add sapling-py
 Quickstart
 -----------
 
-- Register for an account at [Sapling.ai](https://sapling.ai).
-- After registering and signing in, generate a development API key in your [dashboard](https://sapling.ai/api_settings).
-- Install the Python client by following the installation steps above.
+### Try AI detector tools without a key
+
+`sapling models --json` reads the public model catalog over the network.
+It sends no API key or document. The second example checks a dataset
+entirely offline. Run these commands in an empty directory.
+
+```sh
+sapling models --json
+printf '%s\n' '{"text":"A sample sentence."}' > example.jsonl
+sapling eval-detect example.jsonl --dry-run --json
+```
+
+The dry run reports one row and one planned batch. Neither command scores
+the sample or incurs a charge.
+
+### Use a private key on your server
+
+[Register](https://sapling.ai/user/register) and create a private key in
+[API settings](https://sapling.ai/api_settings) if you need one. Set
+`SAPLING_API_KEY` through your server's secret manager. For a Bash session,
+read it without displaying the key or saving it in shell history.
+
+```bash
+read -rsp "Private API key: " SAPLING_API_KEY && export SAPLING_API_KEY
+```
+
+### Check a document with paid API access
+
+The hosted free trial excludes AI Detector and Plagiarism, even for testing.
+To use AI Detector,
+[add prepaid credits](https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing)
+or [subscribe](https://sapling.ai/api-checkout). If you already
+have a valid, unexpired key for that account, keep using it.
+
+The next command sends one UTF-8 document for [paid scoring](https://sapling.ai/docs/api/pricing/).
+With `--zero-retention`, repeat checks can incur another charge.
+
+```sh
+sapling detect --file draft.txt --zero-retention
+```
+
+Use results to guide human review. A score cannot establish authorship.
+Keep `detect --json` output private because it can include the original text.
+
+If `detect` or `eval-detect` exits 1 with HTTP 402, check the code before retrying.
+`payment_required` means the hosted trial excludes this request.
+For `monthly_billing_limit` or `credits_depleted`, review the limit or balance in
+[Billing](https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing).
+A key past its selected
+[expiration date](https://sapling.ai/docs/api/api-access/#key-expiration)
+returns HTTP 401 and needs replacement.
+
+### Try Edits on the free trial
 
 ```python
+import os
+
 from sapling import SaplingClient
 
-API_KEY = '<YOUR_API_KEY>'
-client = SaplingClient(api_key=API_KEY)
+client = SaplingClient(api_key=os.environ['SAPLING_API_KEY'])
 edits = client.edits('Lets get started!', session_id='test_session')['edits']
 ```
 
-
-- The result should be an array of edits of this form:
+A suggested correction looks like this.
 
 ```json
 [{
@@ -51,7 +104,6 @@ edits = client.edits('Lets get started!', session_id='test_session')['edits']
 ```
 
 - More information on [request options and response structure](https://sapling.ai/docs/api/edits-overview).
-- Get a production key by following [this documentation](https://sapling.ai/docs/api/api-access).
 
 ### Review team terminology
 
@@ -102,7 +154,7 @@ print(usage['total_characters'], usage['by_endpoint'])
 def report(sample):
     print(sample['endpoint'], sample['used'], sample['remaining'], sample['reset_seconds'])
 
-client = SaplingClient(api_key=API_KEY, on_rate_limit=report)
+client = SaplingClient(api_key=os.environ['SAPLING_API_KEY'], on_rate_limit=report)
 client.statistics('How are you?')
 ```
 
@@ -132,22 +184,17 @@ langs = client.langdetect(['Bonjour le monde', 'Hello world'])
 Command-line interface
 ----------------------
 
-Installing `sapling-py` installs the `sapling` command (also available via `python -m sapling`):
+Installing `sapling-py` installs the `sapling` command, also available as
+`python -m sapling`. These examples use `SAPLING_API_KEY` and send text to the API.
 
 ```sh
-export SAPLING_API_KEY='<YOUR_API_KEY>'
-
 sapling edits "Lets get started!" --auto-apply
-sapling detect --file essay.txt --fail-above 0.8
-sapling eval-detect dataset.jsonl --dry-run --json
 sapling pii "Email jane@example.com" --redact --fail-on-pii
 sapling chunk --file long-doc.txt --max-length 500
-sapling models
 ```
 
 CI guard flags (`--fail-above`, `--fail-on-pii`, `--fail-on-edits`, `--fail-on-plagiarism`)
 exit with status `2` when triggered.
-
 
 ### Validate a detector dataset offline
 

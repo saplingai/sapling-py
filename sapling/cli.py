@@ -18,6 +18,7 @@ from .version import __version__
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_CHECK_FAILED = 2
+_DETECTOR_BILLING = 'https://sapling.ai/api_settings?tool=detector&input=text&tab=billing#billing'
 
 
 def _read_text(args, stdin=None):
@@ -36,13 +37,17 @@ def _read_text(args, stdin=None):
     raise ValueError('no input text provided (pass text, --file PATH, or pipe via stdin)')
 
 
+def _hosted_api(hostname):
+    return not hostname or hostname.rstrip('/').lower() == 'https://api.sapling.ai'
+
+
 def _make_client(args, require_key=True):
     api_key = args.api_key or os.environ.get('SAPLING_API_KEY', '')
     if require_key and not api_key:
-        raise ValueError(
-            'API key required: set SAPLING_API_KEY or pass --api-key. '
-            'Get a key at https://sapling.ai/api_settings.'
-        )
+        message = 'API key required. Set SAPLING_API_KEY in your environment.'
+        if _hosted_api(args.hostname):
+            message += ' Get a private key at https://sapling.ai/api_settings.'
+        raise ValueError(message)
     return SaplingClient(
         api_key=api_key,
         timeout=args.timeout,
@@ -59,6 +64,32 @@ def _split_csv_arg(value):
 
 def _print_json(data, out):
     out.write(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+
+
+def _detector_error(error, hostname):
+    # Responses can echo private text and URLs. Only use known codes and fixed links.
+    message = f'Sapling API error HTTP {error.status_code}'
+    code = error.code
+    if code in ('aidetect_version_unavailable', 'invalid_request', 'invalid_api_key',
+                'rate_limited', 'payment_required', 'credits_depleted', 'monthly_billing_limit',
+                'key_expired', 'subscription_expired', 'trial_daily_limit'):
+        message += f' ({code})'
+    if error.status_code != 402:
+        return message
+    if not _hosted_api(hostname):
+        return message + '. Check access with your server administrator before retrying.'
+    if code == 'payment_required':
+        hint = ('The free trial excludes AI detection. Add prepaid credits or subscribe, '
+                'then retry with the same unexpired key.')
+    elif code == 'monthly_billing_limit':
+        hint = 'Review your monthly billing limit before retrying.'
+    elif code == 'credits_depleted':
+        hint = 'Check your prepaid credit balance before retrying.'
+    elif code == 'trial_daily_limit':
+        return message + '. The daily allowance resets at UTC midnight.'
+    else:
+        hint = 'Check your API plan or credit balance before retrying.'
+    return f'{message}. {hint} {_DETECTOR_BILLING}'
 
 
 def _cmd_detect(args, out, stdin):
@@ -816,17 +847,18 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
             return _cmd_models(args, out, stdin)
         raise ValueError(f'unknown command: {args.command}')
     except SaplingError as exc:
+        if args.command in ('detect', 'eval-detect'):
+            err.write(_detector_error(exc, args.hostname) + '\n')
+            return EXIT_ERROR
         error_code = exc.code
-        if args.command == 'eval-detect' and error_code not in (
-                'aidetect_version_unavailable', 'invalid_request', 'invalid_api_key',
-                'payment_required', 'rate_limited'):
-            error_code = None
         code = f' ({error_code})' if error_code else ''
-        detail = '' if args.command in ('review', 'eval-detect') else f': {exc.body}'
+        detail = '' if args.command == 'review' else f': {exc.body}'
         err.write(f'Sapling API error HTTP {exc.status_code}{code}{detail}\n')
         return EXIT_ERROR
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        if args.command == 'eval-detect' and isinstance(exc, OSError):
+        if args.command == 'detect' and isinstance(exc, (OSError, UnicodeError)):
+            err.write('Error: check your input file and detector connection.\n')
+        elif args.command == 'eval-detect' and isinstance(exc, OSError):
             err.write('Error: could not complete detector evaluation\n')
         else:
             err.write(f'Error: {exc}\n')
