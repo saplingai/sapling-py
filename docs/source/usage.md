@@ -223,6 +223,60 @@ sapling chunk --file long-doc.txt --max-length 500
 CI guard flags (`--fail-above`, `--fail-on-pii`, `--fail-on-edits`, `--fail-on-plagiarism`)
 exit with status `2` when triggered.
 
+(bulk-plan)=
+### Plan large detector datasets offline
+
+With `sapling-py` 4.20+, check a UTF-8 JSONL file of any number of documents
+without a key. Use one object per line with `text` and an optional `id`. Omit
+blank lines and keep IDs unique across the entire file. The default command
+only prints counts. It writes no files and makes no API requests.
+
+```sh
+sapling bulk-detect plan documents.jsonl --json
+```
+
+For 1,000 articles of 6,000 Unicode characters each, the result is
+`{"total_items": 1000, "total_chars": 6000000, "total_jobs": 7}`.
+Six jobs hold 166 articles each and the last holds four. The planner keeps
+input order, starting a new job before exceeding 1,000 items or 1,000,000
+characters. It rejects a document over 200,000 characters without splitting it.
+Counts describe the input. They do not estimate cost.
+
+**To save local copies**, choose a new directory in a trusted, writable parent
+on a POSIX filesystem. The planner refuses to overwrite existing paths. It writes
+owner-only files and publishes the directory after validating every row.
+
+```sh
+sapling bulk-detect plan documents.jsonl --output-dir private-plan
+sapling bulk-detect submit private-plan/job-000001.jsonl --dry-run --json
+```
+
+Protect the job files, which contain the original text and IDs. The private
+`manifest.json` contains counts and a `jobs` list. Each entry gives the
+`file`, zero-based `start_index`, `total_items`, `total_chars` and a fresh
+`idempotency_key` UUID. The planner reads one row at a time, retaining IDs
+for duplicate checks and one manifest entry per saved job. Allow disk space
+for another copy of the input. A forced shutdown can leave private staging
+files in the parent.
+
+**Only when ready to pay**, submit one reviewed file at a time. Live jobs store
+text temporarily. Set `SAPLING_API_KEY` on your server and set
+`SAPLING_IDEMPOTENCY_KEY` to the saved UUID for that exact file. Keep the UUID
+out of logs. For the first file, run the following command.
+
+```sh
+sapling bulk-detect submit private-plan/job-000001.jsonl --live --json
+```
+
+Save the returned `bulk_id` with that job. Resume status and results by ID as
+shown below. If the receipt is lost, only retry with the same API credential,
+saved UUID, file and options while the job exists. Replanning generates new
+UUIDs and can cause another paid submission.
+
+Add the job's `start_index` to each result's `index`, including failures.
+For example, index 2 in a job starting at 166 maps to row 168 (line 169).
+Resume that job with `--offset 3` after processing that row.
+
 (bulk-detector)=
 ### Submit and resume a bulk detection job
 

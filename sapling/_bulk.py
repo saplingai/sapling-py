@@ -7,6 +7,8 @@ from concurrent.futures import Future, TimeoutError as FutureTimeout
 from threading import Thread, TIMEOUT_MAX
 from urllib.parse import urlsplit
 
+MAX_ITEMS = 1000
+MAX_TOTAL_CHARS = 1000000
 TERMINAL = ('succeeded', 'partial', 'failed')
 _STATES = ('queued', 'running') + TERMINAL
 _UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', re.I)
@@ -103,14 +105,14 @@ def _check_version(version):
         raise BulkError('invalid detector version')
 
 
-def _items(rows):
+def checked_items(rows, *, single_job):
+    """Validate in order and enforce unique IDs across the whole input."""
     if not isinstance(rows, Iterable) or isinstance(rows, (str, bytes, dict, set, frozenset)):
         raise BulkError('items must be an ordered iterable of documents')
-    items = []
     seen = set()
     total = 0
     for index, item in enumerate(rows):
-        if index >= 1000:
+        if single_job and index >= MAX_ITEMS:
             raise BulkError('a bulk job accepts at most 1,000 items')
         if not isinstance(item, dict) or item.keys() - {'text', 'id'}:
             raise BulkError(f'item {index} must contain text and optionally id only')
@@ -119,7 +121,7 @@ def _items(rows):
                 or _INVALID_TEXT.search(text)):
             raise BulkError(f'item {index} needs nonblank text up to 200,000 characters')
         total += len(text)
-        if total > 1000000:
+        if single_job and total > MAX_TOTAL_CHARS:
             raise BulkError('a bulk job accepts up to 1,000,000 characters in total')
         row = {'text': text}
         if 'id' in item:
@@ -129,10 +131,13 @@ def _items(rows):
                 raise BulkError(f'item {index} needs a unique id of 1 to 128 characters')
             row['id'] = identity
             seen.add(identity)
-        items.append(row)
-    if not items:
+        yield row
+    if not total:
         raise BulkError('a bulk job requires at least one item')
-    return items
+
+
+def _items(rows):
+    return list(checked_items(rows, single_job=True))
 
 
 def submission(items, *, idempotency_key=None, version=None, strict_version=None, lang=None,
@@ -186,7 +191,7 @@ def check_capabilities(catalog, data):
 def _check_identity(data, bulk_id):
     if (not isinstance(data, dict) or job_id(data.get('bulk_id')) != bulk_id
             or data.get('status') not in _STATES or not _integer(data.get('total_items'))
-            or not 1 <= data['total_items'] <= 1000):
+            or not 1 <= data['total_items'] <= MAX_ITEMS):
         raise BulkError('invalid bulk job identity, state or size')
     if 'strict_version' in data:
         if data['strict_version'] is not True:

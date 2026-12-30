@@ -12,7 +12,7 @@ import re
 import sys
 import time
 
-from . import _bulk
+from . import _bulk, _bulk_plan
 from .client import SaplingClient, SaplingError
 from .version import __version__
 
@@ -508,6 +508,14 @@ def _bulk_result(row):
 
 
 def _cmd_bulk_detect(args, out):
+    if args.bulk_action == 'plan':
+        summary = _bulk_plan.plan(_bulk_records(args.dataset), args.output_dir)
+        if args.json:
+            _print_json(summary, out)
+        else:
+            out.write('Offline plan (no API calls). '
+                      + ' '.join(f'{k}={v}' for k, v in summary.items()) + '\n')
+        return EXIT_OK
     if args.timeout <= 0:
         raise _bulk.BulkError('--timeout must be positive')
     if args.bulk_action == 'submit':
@@ -800,8 +808,17 @@ def _cmd_models(args, out, stdin):
 
 
 def _bulk_parser(sub, common):
-    bulk = sub.add_parser('bulk-detect', help='Submit or resume a paid asynchronous detector job.')
+    bulk = sub.add_parser('bulk-detect', help='Plan offline or submit and resume paid jobs.')
     actions = bulk.add_subparsers(dest='bulk_action', required=True)
+    plan = actions.add_parser(
+        'plan', allow_abbrev=False, help='Count or split a large JSONL dataset offline.',
+        description='Validate and count jobs locally. No API calls, key or charges. '
+                    'Only --output-dir saves job files containing source text and a separate '
+                    'manifest with one retry key per job.')
+    plan.add_argument('dataset', help='UTF-8 JSONL with text and optional globally unique id.')
+    plan.add_argument('--json', action='store_true', help='Print only aggregate counts as JSON.')
+    plan.add_argument('--output-dir', metavar='NEW_PRIVATE_DIR',
+                      help='Write job files and a private manifest in a new POSIX directory.')
     submit = actions.add_parser(
         'submit', parents=[common], allow_abbrev=False, help='Validate JSONL or submit one job.',
         description='Offline by default. Live submission uses paid scoring and temporarily stores '
@@ -1020,7 +1037,10 @@ def main(argv=None, stdout=None, stderr=None, stdin=None):
         return EXIT_ERROR
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.command == 'bulk-detect':
-            if not (args.api_key or os.environ.get('SAPLING_API_KEY')):
+            if args.bulk_action == 'plan':
+                err.write('Offline planning stopped. Check available disk space and choose '
+                          'a new directory under a writable parent.\n')
+            elif not (args.api_key or os.environ.get('SAPLING_API_KEY')):
                 err.write(_missing_key_message(args.hostname) + '\n')
             elif args.bulk_action == 'submit':
                 err.write('Submission unconfirmed. A paid job may exist. Check before retrying '
