@@ -4,7 +4,7 @@ Sapling for Python
 Use the [Sapling API](https://sapling.ai/docs/) from Python or the command line.
 After {ref}`installation`, follow the {ref}`quickstart` to fetch the public model
 catalog and run a dataset check offline. Neither step requires an API key.
-For larger workloads, see {ref}`bulk-detector`.
+For larger workloads, see {ref}`bulk-plan` and {ref}`bulk-detector`.
 
 The hosted free trial includes Edits. AI Detector and Plagiarism calls require
 [paid API access](https://sapling.ai/docs/api/pricing/), even for testing.
